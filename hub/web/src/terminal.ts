@@ -116,6 +116,9 @@ export function insertIntoTerminal(name: string, text: string, hostId = 'local')
 }
 
 export class TerminalSession {
+  private static readonly encoder = new TextEncoder()
+  private static readonly MAX_BACKGROUND_BUFFER_BYTES = 256 * 1024
+
   private term: Terminal
   private fit: FitAddon
   private ws: WebSocket | null = null
@@ -123,6 +126,10 @@ export class TerminalSession {
   private attempt = 0
   private ended = false
   private disposed = false
+  private active = true
+  private pendingChunks: Uint8Array[] = []
+  private pendingBytes = 0
+  private pendingOverflow = false
   private resizeTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private observer: ResizeObserver
@@ -267,6 +274,58 @@ export class TerminalSession {
     }
   }
 
+  // Background terminals defer DOM writes into a bounded ring buffer while
+  // still reporting activity, preventing noisy hidden sessions from starving
+  // the active foreground terminal on the single UI thread.
+  setActive(active: boolean): void {
+    if (this.disposed) return
+    const wasActive = this.active
+    this.active = active
+    if (!active || wasActive) return
+
+    if (this.pendingChunks.length > 0) {
+      if (this.pendingChunks.length === 1) {
+        this.term.write(this.pendingChunks[0])
+      } else {
+        const merged = new Uint8Array(this.pendingBytes)
+        let offset = 0
+        for (const chunk of this.pendingChunks) {
+          merged.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        this.term.write(merged)
+      }
+      this.pendingChunks = []
+      this.pendingBytes = 0
+    }
+
+    const hadOverflow = this.pendingOverflow
+    this.pendingOverflow = false
+    this.refit()
+    if (hadOverflow) {
+      const { cols, rows } = this.proposedSize()
+      if (rows >= 2) {
+        this.sendResize(cols, rows - 1)
+      }
+      this.sendResize(cols, rows)
+    }
+    this.focus()
+  }
+
+  private bufferBackgroundChunk(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return
+    this.pendingChunks.push(chunk)
+    this.pendingBytes += chunk.byteLength
+    while (
+      this.pendingBytes > TerminalSession.MAX_BACKGROUND_BUFFER_BYTES &&
+      this.pendingChunks.length > 0
+    ) {
+      const dropped = this.pendingChunks.shift()!
+      this.pendingBytes -= dropped.byteLength
+      this.pendingOverflow = true
+    }
+  }
+
   // Live font-size change from the terminal header. The re-fit re-measures
   // the grid and reports the new dimensions, so tmux re-lays-out its content.
   setFontSize(px: number): void {
@@ -375,7 +434,12 @@ export class TerminalSession {
         if (typeof ev.data === 'string') {
           this.handleControl(ev.data)
         } else {
-          this.term.write(new Uint8Array(ev.data))
+          const chunk = new Uint8Array(ev.data)
+          if (this.active) {
+            this.term.write(chunk)
+          } else {
+            this.bufferBackgroundChunk(chunk)
+          }
           this.fireActivity()
         }
       }
@@ -476,7 +540,7 @@ export class TerminalSession {
 
   private sendBinary(data: string): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(new TextEncoder().encode(data))
+      this.ws.send(TerminalSession.encoder.encode(data))
     }
   }
 
@@ -521,6 +585,9 @@ export class TerminalSession {
     this.disposed = true
     liveSessions.delete(this)
     this.generation++
+    this.pendingChunks = []
+    this.pendingBytes = 0
+    this.pendingOverflow = false
     if (this.resizeTimer) clearTimeout(this.resizeTimer)
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.observer?.disconnect()

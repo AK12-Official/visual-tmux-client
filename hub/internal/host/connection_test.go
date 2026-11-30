@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,4 +380,229 @@ func TestTransportLifecycleSeparation(t *testing.T) {
 		t.Fatalf("control client was closed by file cancellation: %v", err)
 	}
 	_ = controlSession.Close() //nolint:errcheck // test cleanup
+}
+
+func TestDedicatedTerminalKeepaliveClosesFailedTransport(t *testing.T) {
+	// Start a mock SSH server that drops the TCP connection on first keepalive
+	// probe, verifying that dedicated terminal keepalive detects the dead peer
+	// and releases the host semaphore slot.
+	signer := generateTestHostKey(t)
+	hostKey := signer.PublicKey()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck // test cleanup
+
+	serverConfig := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	serverConfig.AddHostKey(signer)
+
+	var connMu sync.Mutex
+	var serverConns []net.Conn
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connMu.Lock()
+			serverConns = append(serverConns, c)
+			connMu.Unlock()
+			go func(nc net.Conn) {
+				_, chans, reqs, hsErr := ssh.NewServerConn(nc, serverConfig)
+				if hsErr != nil {
+					return
+				}
+				go func() {
+					for req := range reqs {
+						if req.Type == "@keepalive@openssh.com" {
+							_ = nc.Close() //nolint:errcheck // simulate dead peer on keepalive
+							return
+						}
+						if req.WantReply {
+							_ = req.Reply(false, nil) //nolint:errcheck // reject unknown request
+						}
+					}
+				}()
+				for newChan := range chans {
+					_ = newChan.Reject(ssh.Prohibited, "no channels") //nolint:errcheck // test server rejects channels
+				}
+			}(c)
+		}
+	}()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, _ := setupTestRegistryWithHost(t, "keepalive-host", uint16(port), hostKey)
+
+	cfg := host.DefaultConnectionConfig()
+	cfg.KeepaliveInterval = 40 * time.Millisecond
+	cfg.MaxConnections = 1
+	mgr := host.NewConnectionManager(cfg, reg)
+	defer mgr.Close() //nolint:errcheck // test cleanup
+
+	lease, err := mgr.Lease(context.Background(), "keepalive-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	termConn, err := lease.OpenDedicated(context.Background(), "terminal")
+	if err != nil {
+		t.Fatalf("OpenDedicated failed: %v", err)
+	}
+	defer termConn.Close() //nolint:errcheck // test cleanup
+
+	// Wait for the keepalive probe to fail and close termConn, freeing the 1-slot semaphore.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	termConn2, err := lease.OpenDedicated(ctx, "terminal")
+	if err != nil {
+		t.Fatalf("expected semaphore slot to be released by terminal keepalive failure, got: %v", err)
+	}
+	_ = termConn2.Close() //nolint:errcheck // test cleanup
+
+	connMu.Lock()
+	for _, c := range serverConns {
+		_ = c.Close() //nolint:errcheck // test server conn cleanup
+	}
+	connMu.Unlock()
+}
+
+func TestInvalidateDuringDialDoesNotLeakSemaphoreOrClients(t *testing.T) {
+	signer := generateTestHostKey(t)
+	hostKey := signer.PublicKey()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck // test cleanup
+
+	serverConfig := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			time.Sleep(30 * time.Millisecond) // widen dial window for concurrent Invalidate
+			return &ssh.Permissions{}, nil
+		},
+	}
+	serverConfig.AddHostKey(signer)
+
+	var activeServerConns atomic.Int32
+	var connMu sync.Mutex
+	var allServerConns []net.Conn
+	t.Cleanup(func() {
+		connMu.Lock()
+		for _, c := range allServerConns {
+			_ = c.Close() //nolint:errcheck // test server conn cleanup
+		}
+		connMu.Unlock()
+	})
+
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connMu.Lock()
+			allServerConns = append(allServerConns, c)
+			connMu.Unlock()
+			go func(nc net.Conn) {
+				sConn, chans, reqs, hsErr := ssh.NewServerConn(nc, serverConfig)
+				if hsErr != nil {
+					_ = nc.Close() //nolint:errcheck // failed handshake cleanup
+					return
+				}
+				activeServerConns.Add(1)
+				defer activeServerConns.Add(-1)
+				go ssh.DiscardRequests(reqs)
+				go func() {
+					for newChan := range chans {
+						_ = newChan.Reject(ssh.Prohibited, "no channels") //nolint:errcheck // reject channels
+					}
+				}()
+				_ = sConn.Wait() //nolint:errcheck // wait for client disconnect
+			}(c)
+		}
+	}()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, _ := setupTestRegistryWithHost(t, "race-host", uint16(port), hostKey)
+
+	cfg := host.DefaultConnectionConfig()
+	cfg.MaxConnections = 2
+	mgr := host.NewConnectionManager(cfg, reg)
+	defer mgr.Close() //nolint:errcheck // test cleanup
+
+	for range 5 {
+		lease, err := mgr.Lease(context.Background(), "race-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			c, cErr := lease.GetControl(context.Background())
+			if cErr == nil && c != nil {
+				_ = c.Close() //nolint:errcheck // close if dial won before invalidate
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			mc, dErr := lease.OpenDedicated(context.Background(), "terminal")
+			if dErr == nil && mc != nil {
+				_ = mc.Close() //nolint:errcheck // close if dial won before invalidate
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(15 * time.Millisecond)
+			mgr.Invalidate("race-host")
+		}()
+		wg.Wait()
+	}
+
+	// Assert all server-side SSH connections from invalidated dials were closed (no orphaned clients).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && activeServerConns.Load() > 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if leaked := activeServerConns.Load(); leaked != 0 {
+		t.Fatalf("leaked %d orphaned SSH connections after Invalidate during dial", leaked)
+	}
+
+	// Verify a fresh lease can still acquire both slots cleanly.
+	lease, err := mgr.Lease(context.Background(), "race-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c1, err := lease.OpenDedicated(ctx, "terminal")
+	if err != nil {
+		t.Fatalf("slot 1 failed after race: %v", err)
+	}
+	c2, err := lease.OpenDedicated(ctx, "terminal")
+	if err != nil {
+		_ = c1.Close() //nolint:errcheck // cleanup on failure
+		t.Fatalf("slot 2 failed after race: %v", err)
+	}
+	_ = c1.Close() //nolint:errcheck // test cleanup
+	_ = c2.Close() //nolint:errcheck // test cleanup
 }

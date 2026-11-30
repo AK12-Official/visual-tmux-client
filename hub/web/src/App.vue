@@ -118,15 +118,8 @@ function handleActiveHostRemoved(removedId: string): void {
     if (filesDirty.value) {
       fileManagerOpen.value = true
     }
-    // Dropping panels for the removed host so no new input is sent
-    for (const key of Object.keys(panelIds.value)) {
-      const colon = key.indexOf(':')
-      const host = colon >= 0 ? key.slice(0, colon) : 'local'
-      const name = colon >= 0 ? key.slice(colon + 1) : key
-      if (host === removedId) {
-        disposeTerminalSession(name, host)
-      }
-    }
+    selected.value = null
+    dropPanelsForHost(removedId)
     const recent = safeStorageGet(RECENT_HOST_KEY)
     if (recent === removedId) {
       safeStorageRemove(RECENT_HOST_KEY)
@@ -140,6 +133,7 @@ async function loadAvailableHosts(isBootstrap = false): Promise<void> {
   hostDiscoveryError.value = ''
   try {
     const prevConnRev = currentHost.value?.connectionRevision
+    const prevHosts = new Map(availableHosts.value.map((h) => [h.id, h.connectionRevision]))
     const [list, settings] = await Promise.all([
       listHosts(),
       getHostSettings().catch(() => null),
@@ -147,6 +141,19 @@ async function loadAvailableHosts(isBootstrap = false): Promise<void> {
     availableHosts.value = Array.isArray(list) ? list : []
     hostDiscoveryLoading.value = false
     const nextConnRev = currentHost.value?.connectionRevision
+
+    // Clean up retained panels for any inactive host that was removed or
+    // changed its connectionRevision while in the background.
+    if (prevHosts.size > 0) {
+      const nextHosts = new Map(availableHosts.value.map((h) => [h.id, h.connectionRevision]))
+      for (const [id, oldRev] of prevHosts) {
+        if (id === currentHostId.value) continue
+        const newRev = nextHosts.get(id)
+        if (newRev === undefined || newRev !== oldRev) {
+          dropPanelsForHost(id)
+        }
+      }
+    }
 
     if (availableHosts.value.length === 0) {
       if (currentHostId.value && !activeHostRemoved.value) {
@@ -193,6 +200,7 @@ async function loadAvailableHosts(isBootstrap = false): Promise<void> {
       !activeHostRemoved.value
     ) {
       selected.value = null
+      dropPanelsForHost(currentHostId.value)
       void refresh()
     }
   } catch (err) {
@@ -243,28 +251,54 @@ const connStates = shallowRef<Record<string, ConnState>>(nameMap())
 
 const hasToken = computed(() => !!token.value)
 
-// --- Terminal panel identity ---
-// KeepAlive caches one TerminalView per key, and nothing ever evicts an entry.
-// Keying by session name would therefore strand a panel whenever its session is
-// renamed: the name changes, the session does not, so the still-live panel
-// (xterm instance, WebSocket, and the hub-side tmux client, pty and
-// `tmux attach-session` process behind it) stays cached under a name that no
-// longer exists while a second attachment mounts beside it. Keying by a stable
-// per-session id that renames carry over keeps one panel per session, so a
-// rename reuses the existing attachment instead of leaking it.
-// Panel keys are scoped by host so same-named sessions on different hosts have
-// separate panel identities in KeepAlive.
+// --- Terminal panel identity (bounded LRU pool) ---
+// Live terminal panels are held in an explicit LRU array capped at
+// MAX_OPEN_PANELS and toggled with v-show instead of an unbounded <KeepAlive>.
+// Removing a panel on kill, prune, eviction, or host invalidation immediately
+// unmounts its TerminalView, releasing its DOM subtree, xterm instance,
+// WebSocket, and locale listener without retaining dead entries.
+const MAX_OPEN_PANELS = 8
+interface OpenPanel {
+  id: number
+  hostId: string
+  session: string
+  lastUsed: number
+}
+const openPanels = ref<OpenPanel[]>([])
 const panelIds = shallowRef<Record<string, number>>(nameMap())
 let nextPanelId = 1
+let panelUseSeq = 0
 
-function panelKey(name: string, hostId = currentHostId.value): string {
-  return `${hostId}:${name}`
+function panelKey(name: string, hostId?: string | null): string {
+  return `${hostId ?? currentHostId.value ?? 'local'}:${name}`
 }
 
 function select(name: string): void {
-  const key = panelKey(name)
-  if (panelIds.value[key] === undefined) {
-    panelIds.value = nameMap(panelIds.value, { [key]: nextPanelId++ })
+  const hostId = currentHostId.value ?? 'local'
+  const key = panelKey(name, hostId)
+  const existing = openPanels.value.find((p) => p.hostId === hostId && p.session === name)
+  if (existing) {
+    // Keep openPanels in stable DOM order so switching never moves xterm nodes
+    // (which resets .xterm-viewport scrollTop); track recency via lastUsed.
+    existing.lastUsed = ++panelUseSeq
+    if (panelIds.value[key] === undefined) {
+      panelIds.value = nameMap(panelIds.value, { [key]: existing.id })
+    }
+  } else {
+    const id = nextPanelId++
+    openPanels.value.push({ id, hostId, session: name, lastUsed: ++panelUseSeq })
+    panelIds.value = nameMap(panelIds.value, { [key]: id })
+    while (openPanels.value.length > MAX_OPEN_PANELS) {
+      let lru: OpenPanel | null = null
+      for (const candidate of openPanels.value) {
+        if (candidate.id === id) continue
+        if (!lru || candidate.lastUsed < lru.lastUsed) {
+          lru = candidate
+        }
+      }
+      if (!lru) break
+      dropPanel(lru.session, lru.hostId)
+    }
   }
   selected.value = name
 }
@@ -273,12 +307,13 @@ const selectedPanelId = computed(() =>
   selected.value === null ? null : panelIds.value[panelKey(selected.value)] ?? null,
 )
 
-// Whether the selected session still exists server-side, from the same polled
-// list that renders the sidebar. Drives the terminal's ended overlay: a
-// detached-but-alive session offers Reconnect; a gone one states its end.
-const selectedAlive = computed(() =>
-  selected.value !== null && sessions.value.some((s) => s.name === selected.value),
-)
+function isPanelAlive(panel: OpenPanel): boolean {
+  if (panel.hostId === currentHostId.value) {
+    return sessions.value.some((s) => s.name === panel.session)
+  }
+  const cached = cachedSessionsByHost.value[panel.hostId]
+  return cached ? cached.some((s) => s.name === panel.session) : true
+}
 
 // --- Terminal header: font size (persisted), fullscreen, close ---
 
@@ -343,6 +378,8 @@ function onDirtyChange(d: boolean, hosts?: string[]) {
 function onHostDeleted(id: string) {
   if (currentHostId.value === id) {
     handleActiveHostRemoved(id)
+  } else {
+    dropPanelsForHost(id)
   }
   void loadAvailableHosts(false)
 }
@@ -485,27 +522,59 @@ const helpOpen = ref(false)
 const hostManagerOpen = ref(false)
 const settingsOpen = ref(false)
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollingActive = false
+let refreshInFlight = false
+let inFlightHostId: string | null = null
+
+function scheduleNextPoll() {
+  if (!pollingActive) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  pollTimer = setTimeout(() => {
+    pollTimer = null
+    void refresh(false)
+  }, getConfig().web.session_poll_interval)
+}
 
 function startPolling() {
-  if (pollTimer) return
-  pollTimer = setInterval(() => void refresh(), getConfig().web.session_poll_interval)
+  pollingActive = true
+  scheduleNextPoll()
 }
 
 function stopPolling() {
+  pollingActive = false
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+  } else if (pollingActive && hasToken.value && currentHostId.value && !activeHostRemoved.value) {
+    void refresh(false)
   }
 }
 
 let refreshSeq = 0
 
-async function refresh() {
+async function refresh(force = true) {
   if (!hasToken.value || !currentHostId.value || activeHostRemoved.value) return
+  if (!force && refreshInFlight && inFlightHostId === currentHostId.value) return
   const seq = ++refreshSeq
   const targetHostId = currentHostId.value
   const targetConnectionRevision = currentHost.value?.connectionRevision
+  refreshInFlight = true
+  inFlightHostId = targetHostId
   try {
     const list = await listSessions(targetHostId)
     if (seq !== refreshSeq) return
@@ -575,6 +644,14 @@ async function refresh() {
     ) {
       stopPolling()
     }
+  } finally {
+    if (seq === refreshSeq) {
+      refreshInFlight = false
+      inFlightHostId = null
+      if (pollingActive) {
+        scheduleNextPoll()
+      }
+    }
   }
 }
 
@@ -585,6 +662,7 @@ function cleanupSessionState() {
     const name = colon >= 0 ? key.slice(colon + 1) : key
     disposeTerminalSession(name, host)
   }
+  openPanels.value = []
   panelIds.value = nameMap()
   connStates.value = nameMap()
   activity.value = nameMap()
@@ -760,58 +838,55 @@ async function onRename(oldName: string, newName: string) {
   const targetConnectionRev = currentHost.value?.connectionRevision
   try {
     await renameSession(oldName, newName, targetHostId, targetConnectionRev)
+    // Always retarget the panel & attachment for targetHostId even if the user
+    // switched hosts while the rename request was in flight.
+    const oldKey = panelKey(oldName, targetHostId)
+    const newKey = panelKey(newName, targetHostId)
+    const existingPanel = openPanels.value.find(
+      (p) => p.hostId === targetHostId && p.session === oldName,
+    )
+    if (existingPanel) {
+      existingPanel.session = newName
+    }
+    const id = panelIds.value[oldKey]
+    if (id !== undefined) {
+      const next = nameMap(panelIds.value, { [newKey]: id })
+      delete next[oldKey]
+      panelIds.value = next
+    }
+    if (connStates.value[oldKey] !== undefined) {
+      const nextStates = nameMap(connStates.value, { [newKey]: connStates.value[oldKey] })
+      delete nextStates[oldKey]
+      connStates.value = nextStates
+    }
+    if (activity.value[oldKey] !== undefined) {
+      const nextAct = nameMap(activity.value, { [newKey]: activity.value[oldKey] })
+      delete nextAct[oldKey]
+      activity.value = nextAct
+    }
+    const timer = activityTimers.get(oldKey)
+    if (timer) {
+      clearTimeout(timer)
+      activityTimers.delete(oldKey)
+      activityTimers.set(
+        newKey,
+        setTimeout(() => {
+          activityTimers.delete(newKey)
+          const next = nameMap(activity.value)
+          delete next[newKey]
+          activity.value = next
+        }, getConfig().web.activity_decay),
+      )
+    }
+    renameTerminalSession(oldName, newName, targetHostId)
     if (
       currentHostId.value === targetHostId &&
       currentHost.value?.connectionRevision === targetConnectionRev &&
       !activeHostRemoved.value
     ) {
-      // Carry the panel identity across the rename, so the live attachment for
-      // this session is reused rather than stranded in the KeepAlive cache under
-      // a name that no longer exists (see panelIds).
-      const oldKey = panelKey(oldName, targetHostId)
-      const newKey = panelKey(newName, targetHostId)
-      const id = panelIds.value[oldKey]
-      if (id !== undefined) {
-        const next = nameMap(panelIds.value, { [newKey]: id })
-        delete next[oldKey]
-        panelIds.value = next
-      }
-      if (connStates.value[oldKey] !== undefined) {
-        const nextStates = nameMap(connStates.value, { [newKey]: connStates.value[oldKey] })
-        delete nextStates[oldKey]
-        connStates.value = nextStates
-      }
-      if (activity.value[oldKey] !== undefined) {
-        const nextAct = nameMap(activity.value, { [newKey]: activity.value[oldKey] })
-        delete nextAct[oldKey]
-        activity.value = nextAct
-      }
-      const timer = activityTimers.get(oldKey)
-      if (timer) {
-        clearTimeout(timer)
-        activityTimers.delete(oldKey)
-        activityTimers.set(
-          newKey,
-          setTimeout(() => {
-            activityTimers.delete(newKey)
-            const next = nameMap(activity.value)
-            delete next[newKey]
-            activity.value = next
-          }, getConfig().web.activity_decay),
-        )
-      }
-      // Follow the rename: `selected` is the viewed terminal's identity — it
-      // names the ws ticket and the header. Left on the old name, the polled
-      // list no longer contains it, so a live session reads as ended and every
-      // reconnect asks for a ticket the hub answers with session_not_found.
-      if (currentHostId.value === targetHostId && selected.value === oldName) {
+      if (selected.value === oldName) {
         selected.value = newName
       }
-      // Retarget the attachment itself. For the viewed panel the `session` prop
-      // change would reach it, but a panel parked in the KeepAlive cache never
-      // re-renders, so no prop can: without this its terminal keeps the old name
-      // and its next reconnect asks the hub for a session that no longer exists.
-      renameTerminalSession(oldName, newName, targetHostId)
       await refresh()
     }
   } catch (err) {
@@ -832,14 +907,14 @@ async function onRename(oldName: string, newName: string) {
   }
 }
 
-// Killing a session retires its panel identity, so a later session that
-// happens to reuse the name gets a fresh panel rather than the dead one still
-// sitting in the KeepAlive cache (which would greet a brand-new session with an
-// "ended" overlay). Retiring the key makes the cached panel unreachable but not
-// gone — KeepAlive only unmounts on eviction, and nothing evicts here — so its
-// terminal is disposed explicitly, or its xterm instance, scrollback and
-// ResizeObserver would be retained for the life of the page.
+// Retiring a panel removes it from openPanels so Vue unmounts its TerminalView
+// immediately, freeing its DOM subtree, xterm instance, WebSocket, and locale
+// listener without leaking retired entries.
 function dropPanel(name: string, hostId = currentHostId.value ?? 'local'): void {
+  const idx = openPanels.value.findIndex((p) => p.hostId === hostId && p.session === name)
+  if (idx >= 0) {
+    openPanels.value.splice(idx, 1)
+  }
   const key = panelKey(name, hostId)
   if (panelIds.value[key] !== undefined) {
     const next = nameMap(panelIds.value)
@@ -862,6 +937,52 @@ function dropPanel(name: string, hostId = currentHostId.value ?? 'local'): void 
     activityTimers.delete(key)
   }
   disposeTerminalSession(name, hostId)
+}
+
+function dropPanelsForHost(hostId: string): void {
+  const prefix = `${hostId}:`
+  const names = new Set<string>()
+  for (const p of openPanels.value) {
+    if (p.hostId === hostId) names.add(p.session)
+  }
+  for (const key of Object.keys(panelIds.value)) {
+    if (key.startsWith(prefix)) names.add(key.slice(prefix.length))
+  }
+  for (const name of names) {
+    dropPanel(name, hostId)
+  }
+  // Sweep any remaining host-scoped entries in connStates, activity, activityTimers, cachedSessionsByHost
+  let statesChanged = false
+  const nextStates = nameMap(connStates.value)
+  for (const key of Object.keys(nextStates)) {
+    if (key.startsWith(prefix)) {
+      delete nextStates[key]
+      statesChanged = true
+    }
+  }
+  if (statesChanged) connStates.value = nextStates
+
+  let actChanged = false
+  const nextAct = nameMap(activity.value)
+  for (const key of Object.keys(nextAct)) {
+    if (key.startsWith(prefix)) {
+      delete nextAct[key]
+      actChanged = true
+    }
+  }
+  if (actChanged) activity.value = nextAct
+
+  for (const [key, timer] of [...activityTimers.entries()]) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer)
+      activityTimers.delete(key)
+    }
+  }
+  if (cachedSessionsByHost.value[hostId] !== undefined) {
+    const nextCached = nameMap(cachedSessionsByHost.value)
+    delete nextCached[hostId]
+    cachedSessionsByHost.value = nextCached
+  }
 }
 
 async function onKill(name: string) {
@@ -960,6 +1081,12 @@ async function onBulkKill(names: string[]) {
 }
 
 function onState(session: string, state: ConnState, hostId = currentHostId.value ?? 'local') {
+  // Prune permanently ended panels belonging to inactive hosts so dead
+  // sessions on other hosts do not linger until the user switches back.
+  if (state === 'ended' && hostId !== currentHostId.value) {
+    dropPanel(session, hostId)
+    return
+  }
   const key = panelKey(session, hostId)
   connStates.value = nameMap(connStates.value, { [key]: state })
 }
@@ -992,6 +1119,7 @@ onMounted(async () => {
   }
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
@@ -1000,6 +1128,7 @@ onBeforeUnmount(() => {
   stopPolling()
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   cleanupSessionState()
 })
 </script>
@@ -1229,19 +1358,19 @@ onBeforeUnmount(() => {
             ><span aria-hidden="true">✕</span></button>
           </header>
           <div v-if="!selected" class="app__placeholder">{{ t('sessions.selectSessionPlaceholder') }}</div>
-          <KeepAlive>
-            <TerminalView
-              v-if="selected && selectedPanelId !== null"
-              :key="selectedPanelId"
-              :session="selected"
-              :alive="selectedAlive"
-              :font-size="fontSize"
-              :host-id="currentHostId ?? undefined"
-              @state="onState"
-              @notice="onNotice"
-              @activity="onActivity"
-            />
-          </KeepAlive>
+          <TerminalView
+            v-for="panel in openPanels"
+            :key="panel.id"
+            v-show="panel.id === selectedPanelId"
+            :session="panel.session"
+            :alive="isPanelAlive(panel)"
+            :active="panel.id === selectedPanelId"
+            :font-size="fontSize"
+            :host-id="panel.hostId"
+            @state="onState"
+            @notice="onNotice"
+            @activity="onActivity"
+          />
           <div v-if="fileManagerOpen" class="app__files">
             <FileManagerOverlay
               ref="fileManagerRef"

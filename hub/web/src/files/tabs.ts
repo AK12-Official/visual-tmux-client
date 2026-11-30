@@ -30,6 +30,12 @@ export interface OpenFile {
   /** saved is what was last read or written, which dirty is measured against. */
   saved: string
   /**
+   * dirty tracks unsaved edits incrementally when managed by CodeEditor so
+   * keystrokes do not require full-document serialization or string comparison.
+   * When omitted, falls back to `text !== saved`.
+   */
+  dirty?: boolean
+  /**
    * stamp is the modification time last observed from the hub, at both the
    * precisions it reports. It is what the next save is checked against, so it is
    * the observation and not a display value: taking it from anywhere but the
@@ -86,7 +92,7 @@ export function tabElementId(id: number): string {
 
 /** isDirty reports whether a file differs from what was last read or saved. */
 export function isDirty(file: OpenFile): boolean {
-  return file.text !== file.saved
+  return file.dirty !== undefined ? file.dirty : file.text !== file.saved
 }
 
 /** anyDirty reports whether any open file has unsaved edits. */
@@ -182,7 +188,12 @@ export async function saveOpenFile(
  * tab is saved; the next save will be told the file changed -- which it did --
  * and ask before overwriting rather than assuming it did not. */
 export function applySaved(file: OpenFile, stamp: Stamp | null, sent: string): OpenFile {
-  return { ...file, saved: sent, stamp: stamp ?? file.stamp }
+  return {
+    ...file,
+    saved: sent,
+    dirty: file.text !== sent,
+    stamp: stamp ?? file.stamp,
+  }
 }
 
 /** SaveSettlement is what became of a save's answer. */
@@ -287,18 +298,18 @@ export function reconcileTab(
 ): ReconcileResult {
   if (disk.text === file.text) {
     return {
-      file: { ...file, saved: disk.text, stamp: disk.stamp ?? file.stamp },
+      file: { ...file, saved: disk.text, dirty: false, stamp: disk.stamp ?? file.stamp },
       outcome: 'matched',
     }
   }
-  if (file.text !== file.saved && !discardEdits) {
+  if (isDirty(file) && !discardEdits) {
     return {
       file: { ...file, stamp: disk.stamp ?? file.stamp },
       outcome: 'preserved',
     }
   }
   return {
-    file: { ...file, text: disk.text, saved: disk.text, stamp: disk.stamp ?? file.stamp },
+    file: { ...file, text: disk.text, saved: disk.text, dirty: false, stamp: disk.stamp ?? file.stamp },
     outcome: 'reloaded',
   }
 }

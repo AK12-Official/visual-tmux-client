@@ -92,7 +92,7 @@ func (l *ClientLease) GetControl(ctx context.Context) (*ssh.Client, error) {
 	if err := l.CheckValid(); err != nil {
 		return nil, err
 	}
-	return l.manager.getControl(ctx, l.Target)
+	return l.manager.getControl(ctx, l.Target, l.revoked)
 }
 
 // InvalidateControl clears the shared control connection if it matches client.
@@ -107,7 +107,7 @@ func (l *ClientLease) OpenDedicated(ctx context.Context, purpose string) (*Manag
 	if err := l.CheckValid(); err != nil {
 		return nil, err
 	}
-	return l.manager.dialDedicated(ctx, l.Target, purpose)
+	return l.manager.dialDedicated(ctx, l.Target, purpose, l.revoked)
 }
 
 // Registry returns the Registry associated with the connection manager, if any.
@@ -388,40 +388,56 @@ func (m *ConnectionManager) dialAndHandshake(
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
-func (m *ConnectionManager) dialTransport(ctx context.Context, target Target) (*ssh.Client, func(), error) {
+func (m *ConnectionManager) dialTransport(
+	ctx context.Context,
+	target Target,
+	leaseRevoked *atomic.Bool,
+) (*ssh.Client, *hostConnPool, func(), error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return nil, nil, errors.New("connection manager is closed")
+		return nil, nil, nil, errors.New("connection manager is closed")
 	}
 	m.mu.Unlock()
+
+	if leaseRevoked != nil && leaseRevoked.Load() {
+		return nil, nil, nil, &Error{
+			Target: target,
+			Code:   ErrStaleRevision,
+			Cause:  errors.New("host lease revoked"),
+		}
+	}
 
 	connRev := target.ConnectionRevision
 	if connRev == 0 {
 		connRev = target.Revision
 	}
 	pool := m.getPool(target.HostID, connRev)
-	if pool.revoked.Load() {
-		return nil, nil, &Error{Target: target, Code: ErrStaleRevision, Cause: errors.New("host revision revoked")}
+	if pool.revoked.Load() || (leaseRevoked != nil && leaseRevoked.Load()) {
+		return nil, nil, nil, &Error{
+			Target: target,
+			Code:   ErrStaleRevision,
+			Cause:  errors.New("host revision revoked"),
+		}
 	}
 
 	pool.mu.Lock()
 	if time.Now().Before(pool.nextAllowedDial) {
 		failure := pool.lastFailure
 		pool.mu.Unlock()
-		return nil, nil, backoffError(target, failure)
+		return nil, nil, nil, backoffError(target, failure)
 	}
 	pool.mu.Unlock()
 
 	if err := pool.sem.Acquire(ctx, 1); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	releaseSem := func() { pool.sem.Release(1) }
 
 	sshConfig, endpoint, err := m.resolveSSHConfig(ctx, target, connRev)
 	if err != nil {
 		releaseSem()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	client, err := m.dialAndHandshake(ctx, target, endpoint, sshConfig)
@@ -430,17 +446,18 @@ func (m *ConnectionManager) dialTransport(ctx context.Context, target Target) (*
 		if ctx.Err() == nil {
 			pool.recordFailure(m.cfg.MaxBackoff, err)
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	pool.recordSuccess()
-	return client, releaseSem, nil
+	return client, pool, releaseSem, nil
 }
 
 func (m *ConnectionManager) createControlConnection(
 	ctx context.Context,
 	pool *hostConnPool,
 	target Target,
+	leaseRevoked *atomic.Bool,
 ) (*ssh.Client, error) {
 	pool.mu.Lock()
 	if pool.controlClient != nil {
@@ -450,38 +467,60 @@ func (m *ConnectionManager) createControlConnection(
 	}
 	pool.mu.Unlock()
 
-	client, releaseSem, err := m.dialTransport(ctx, target)
+	client, dialedPool, releaseSem, err := m.dialTransport(ctx, target, leaseRevoked)
 	if err != nil {
 		return nil, err
 	}
 
+	m.mu.Lock()
+	managerClosed := m.closed
+	m.mu.Unlock()
+
 	stopKeep := make(chan struct{})
-	pool.mu.Lock()
-	pool.controlClient = client
-	pool.controlStopKeep = stopKeep
-	pool.mu.Unlock()
+	dialedPool.mu.Lock()
+	if managerClosed || dialedPool.revoked.Load() || pool.revoked.Load() ||
+		(leaseRevoked != nil && leaseRevoked.Load()) {
+		dialedPool.mu.Unlock()
+		_ = client.Close() //nolint:errcheck // close orphaned client after revocation
+		releaseSem()
+		return nil, &Error{
+			Target: target,
+			Code:   ErrStaleRevision,
+			Cause:  errors.New("host revision revoked during dial"),
+		}
+	}
+	if dialedPool.controlClient != nil {
+		existing := dialedPool.controlClient
+		dialedPool.mu.Unlock()
+		_ = client.Close() //nolint:errcheck // close duplicate control client
+		releaseSem()
+		return existing, nil
+	}
+	dialedPool.controlClient = client
+	dialedPool.controlStopKeep = stopKeep
+	dialedPool.mu.Unlock()
 
 	go func() {
 		_ = client.Wait() //nolint:errcheck // connection termination watcher
-		pool.mu.Lock()
-		if pool.controlClient == client {
-			pool.controlClient = nil
-			if pool.controlStopKeep != nil {
+		dialedPool.mu.Lock()
+		if dialedPool.controlClient == client {
+			dialedPool.controlClient = nil
+			if dialedPool.controlStopKeep != nil {
 				select {
-				case <-pool.controlStopKeep:
+				case <-dialedPool.controlStopKeep:
 				default:
-					close(pool.controlStopKeep)
+					close(dialedPool.controlStopKeep)
 				}
-				pool.controlStopKeep = nil
+				dialedPool.controlStopKeep = nil
 			}
 		}
-		pool.mu.Unlock()
+		dialedPool.mu.Unlock()
 	}()
 
-	go m.keepaliveLoop(client, pool, stopKeep, releaseSem)
+	go m.keepaliveLoop(client, dialedPool, stopKeep, releaseSem)
 
 	if m.registry != nil {
-		m.triggerPendingCleanups(pool.target)
+		m.triggerPendingCleanups(dialedPool.target)
 	}
 
 	return client, nil
@@ -503,13 +542,20 @@ func (m *ConnectionManager) triggerPendingCleanups(t Target) {
 	}()
 }
 
-func (m *ConnectionManager) getControl(ctx context.Context, target Target) (*ssh.Client, error) {
+func (m *ConnectionManager) getControl(
+	ctx context.Context,
+	target Target,
+	leaseRevoked *atomic.Bool,
+) (*ssh.Client, error) {
+	if leaseRevoked != nil && leaseRevoked.Load() {
+		return nil, &Error{Target: target, Code: ErrStaleRevision, Cause: errors.New("host lease revoked")}
+	}
 	connRev := target.ConnectionRevision
 	if connRev == 0 {
 		connRev = target.Revision
 	}
 	pool := m.getPool(target.HostID, connRev)
-	if pool.revoked.Load() {
+	if pool.revoked.Load() || (leaseRevoked != nil && leaseRevoked.Load()) {
 		return nil, &Error{Target: target, Code: ErrStaleRevision, Cause: errors.New("host revision revoked")}
 	}
 
@@ -522,7 +568,7 @@ func (m *ConnectionManager) getControl(ctx context.Context, target Target) (*ssh
 	pool.mu.Unlock()
 
 	ch := pool.group.DoChan("control", func() (interface{}, error) {
-		return m.createControlConnection(ctx, pool, target)
+		return m.createControlConnection(ctx, pool, target, leaseRevoked)
 	})
 
 	select {
@@ -619,50 +665,94 @@ func (m *ConnectionManager) keepaliveLoop(
 	}
 }
 
-func (m *ConnectionManager) dialDedicated(ctx context.Context, target Target, purpose string) (*ManagedConn, error) {
-	client, releaseSem, err := m.dialTransport(ctx, target)
+func (m *ConnectionManager) dedicatedKeepaliveLoop(
+	client *ssh.Client,
+	managed *ManagedConn,
+	stop chan struct{},
+) {
+	ticker := time.NewTicker(m.cfg.KeepaliveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := client.SendRequest("@keepalive@openssh.com", true, nil)
+				done <- err
+			}()
+
+			select {
+			case <-stop:
+				return
+			case err := <-done:
+				if err != nil {
+					_ = managed.Close() //nolint:errcheck // close dead terminal transport
+					return
+				}
+			case <-time.After(keepaliveTimeout):
+				_ = managed.Close() //nolint:errcheck // close timed-out terminal transport
+				return
+			}
+		}
+	}
+}
+
+func (m *ConnectionManager) dialDedicated(
+	ctx context.Context,
+	target Target,
+	purpose string,
+	leaseRevoked *atomic.Bool,
+) (*ManagedConn, error) {
+	client, pool, releaseSem, err := m.dialTransport(ctx, target, leaseRevoked)
 	if err != nil {
 		return nil, err
 	}
 
-	connRev := target.ConnectionRevision
-	if connRev == 0 {
-		connRev = target.Revision
-	}
-	pool := m.getPool(target.HostID, connRev)
 	managed := &ManagedConn{
 		Client: client,
 		Target: target,
 	}
 
+	stopBg := make(chan struct{})
+	managed.onClose = func() {
+		close(stopBg)
+		pool.mu.Lock()
+		delete(pool.dedicated, managed)
+		pool.mu.Unlock()
+		releaseSem()
+	}
+
+	m.mu.Lock()
+	managerClosed := m.closed
+	m.mu.Unlock()
+
 	pool.mu.Lock()
+	if managerClosed || pool.revoked.Load() || (leaseRevoked != nil && leaseRevoked.Load()) {
+		pool.mu.Unlock()
+		_ = client.Close() //nolint:errcheck // close orphaned dedicated client after revocation
+		releaseSem()
+		return nil, &Error{
+			Target: target,
+			Code:   ErrStaleRevision,
+			Cause:  errors.New("host revision revoked during dial"),
+		}
+	}
 	pool.dedicated[managed] = struct{}{}
 	pool.mu.Unlock()
 
 	if purpose != "terminal" {
-		stopWatcher := make(chan struct{})
-		managed.onClose = func() {
-			close(stopWatcher)
-			pool.mu.Lock()
-			delete(pool.dedicated, managed)
-			pool.mu.Unlock()
-			releaseSem()
-		}
-
 		go func() {
 			select {
 			case <-ctx.Done():
 				_ = managed.Close() //nolint:errcheck // dedicated conn close on context cancellation
-			case <-stopWatcher:
+			case <-stopBg:
 			}
 		}()
 	} else {
-		managed.onClose = func() {
-			pool.mu.Lock()
-			delete(pool.dedicated, managed)
-			pool.mu.Unlock()
-			releaseSem()
-		}
+		go m.dedicatedKeepaliveLoop(client, managed, stopBg)
 	}
 
 	return managed, nil

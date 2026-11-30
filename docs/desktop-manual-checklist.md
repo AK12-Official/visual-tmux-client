@@ -60,7 +60,7 @@ The user reported passing the full [macOS manual acceptance checklist](desktop-m
 on 2026-11-23, including the minimum-version runtime check. Developer ID signing
 and notarization remain optional and require the owner’s signing credentials.
 
-- [ ] Investigate and fix progressive desktop slowdown during extended use.
+- [x] Investigate and fix progressive desktop slowdown during extended use.
   The user observed increasing lag until the app became unusable. Track the
   fix and sustained-use verification in
   [desktop performance TODO](TODO.md#桌面应用).

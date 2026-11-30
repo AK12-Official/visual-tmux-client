@@ -6,7 +6,8 @@ import "sync"
 // the process reader and peer writer.
 type OutputQueue struct {
 	mu        sync.Mutex
-	cond      *sync.Cond
+	notEmpty  *sync.Cond
+	readable  *sync.Cond
 	chunks    [][]byte
 	bytes     int
 	paused    bool
@@ -16,13 +17,25 @@ type OutputQueue struct {
 	lowWater  int
 }
 
+const defaultQueueHighWater = 1024 * 1024 // 1 MiB fallback
+
 // NewOutputQueue creates an OutputQueue with explicit high and low watermarks.
 func NewOutputQueue(highWater, lowWater int) *OutputQueue {
+	if highWater <= 0 {
+		highWater = defaultQueueHighWater
+	}
+	if lowWater <= 0 {
+		lowWater = 1
+	}
+	if lowWater > highWater {
+		lowWater = highWater
+	}
 	q := &OutputQueue{
 		highWater: highWater,
 		lowWater:  lowWater,
 	}
-	q.cond = sync.NewCond(&q.mu)
+	q.notEmpty = sync.NewCond(&q.mu)
+	q.readable = sync.NewCond(&q.mu)
 	return q
 }
 
@@ -34,7 +47,7 @@ func (q *OutputQueue) Push(b []byte) {
 	q.mu.Lock()
 	q.chunks = append(q.chunks, append([]byte(nil), b...))
 	q.bytes += len(b)
-	q.cond.Signal()
+	q.notEmpty.Signal()
 	q.mu.Unlock()
 }
 
@@ -60,12 +73,39 @@ func (q *OutputQueue) ShouldRead() (read, closed bool) {
 	return true, false
 }
 
+// WaitReadable blocks until the queue is below backpressure watermarks or closed.
+// It pauses above highWater and wakes immediately via condition broadcast when
+// Pop drains bytes below lowWater or the queue closes.
+func (q *OutputQueue) WaitReadable() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		if q.closed {
+			return false
+		}
+		if q.paused {
+			if q.bytes < q.lowWater {
+				q.paused = false
+				return true
+			}
+			q.readable.Wait()
+			continue
+		}
+		if q.bytes >= q.highWater {
+			q.paused = true
+			q.readable.Wait()
+			continue
+		}
+		return true
+	}
+}
+
 // Pop retrieves the next chunk, blocking until data arrives or the queue closes.
 func (q *OutputQueue) Pop() ([]byte, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for len(q.chunks) == 0 && !q.closed {
-		q.cond.Wait()
+		q.notEmpty.Wait()
 	}
 	if len(q.chunks) > 0 {
 		c := q.chunks[0]
@@ -75,6 +115,10 @@ func (q *OutputQueue) Pop() ([]byte, bool) {
 			q.chunks = nil
 		}
 		q.bytes -= len(c)
+		if q.paused && q.bytes < q.lowWater {
+			q.paused = false
+			q.readable.Broadcast()
+		}
 		return c, true
 	}
 	return nil, false
@@ -85,7 +129,8 @@ func (q *OutputQueue) CloseWithExit(code *int) {
 	q.mu.Lock()
 	q.closed = true
 	q.exitCode = code
-	q.cond.Broadcast()
+	q.notEmpty.Broadcast()
+	q.readable.Broadcast()
 	q.mu.Unlock()
 }
 
@@ -93,7 +138,8 @@ func (q *OutputQueue) CloseWithExit(code *int) {
 func (q *OutputQueue) CloseAbnormal() {
 	q.mu.Lock()
 	q.closed = true
-	q.cond.Broadcast()
+	q.notEmpty.Broadcast()
+	q.readable.Broadcast()
 	q.mu.Unlock()
 }
 
