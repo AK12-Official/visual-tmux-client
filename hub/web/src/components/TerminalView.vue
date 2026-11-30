@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { TerminalSession, type ConnState, type NoticeLevel } from '../terminal'
 import { getLocale, onLocaleChange, t, type SupportedLocale } from '../i18n/index'
 
@@ -7,6 +7,8 @@ const props = defineProps<{
   session: string
   /** Whether the session still exists server-side (from the polled list). */
   alive: boolean
+  /** Whether this terminal panel is currently visible/foreground. */
+  active?: boolean
   /** Terminal font size in px, owned and persisted by App.vue. */
   fontSize?: number
   /** Host identifier, defaults to 'local'. */
@@ -81,6 +83,7 @@ function attach(): void {
       props.fontSize,
       props.hostId ?? 'local',
     )
+    session.setActive(props.active ?? true)
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     emit('notice', t('terminal.initFailed', { error }))
@@ -101,11 +104,6 @@ onMounted(() => {
     currentLocale.value = loc
   })
   attach()
-})
-
-onActivated(() => {
-  session?.refit()
-  session?.focus()
 })
 
 // Follow a rename of the session this view is showing. KeepAlive reuses this
@@ -131,6 +129,14 @@ watch(
   (px) => {
     if (px !== undefined) session?.setFontSize(px)
   },
+)
+
+watch(
+  () => props.active ?? true,
+  (isActive) => {
+    session?.setActive(isActive)
+  },
+  { flush: 'post' },
 )
 
 onBeforeUnmount(() => {

@@ -13,6 +13,19 @@ export function reset() {
   instances.length = 0
 }
 
+function makeDocSnapshot(text) {
+  return {
+    _snapshot: text,
+    length: text.length,
+    eq(other) {
+      return Boolean(other && other._snapshot === text)
+    },
+    toString() {
+      return text
+    },
+  }
+}
+
 export class EditorView {
   constructor(options) {
     this.options = options
@@ -27,7 +40,7 @@ export class EditorView {
     this.phrases = {}
     this.selection = options.selection ?? { main: { from: 0, to: 0 } }
     this.state = {
-      doc: { toString: () => this.doc },
+      doc: makeDocSnapshot(this.doc),
       phrase: (p) => this.phrases[p] ?? p,
       selection: this.selection,
     }
@@ -101,7 +114,14 @@ export class EditorView {
       (change) => change.from !== change.to || String(change.insert ?? '') !== '',
     )
     if (!changed) return
-    const state = { docChanged: true, state: { doc: { toString: () => this.doc } } }
+    const docSnap = makeDocSnapshot(this.doc)
+    this.state.doc = docSnap
+    const state = {
+      docChanged: true,
+      state: {
+        doc: docSnap,
+      },
+    }
     for (const listener of this.listeners) listener(state)
   }
 

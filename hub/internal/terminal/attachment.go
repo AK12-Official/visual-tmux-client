@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
-	"time"
 )
 
 // Standard WebSocket close status codes.
@@ -167,23 +166,10 @@ func (a *Attachment) outputPump() {
 		default:
 		}
 
-		read, closed := a.queue.ShouldRead()
-		if closed {
+		if !a.queue.WaitReadable() {
 			_ = a.proc.Detach()  //nolint:errcheck // Best-effort process detach
 			_, _ = a.proc.Wait() //nolint:errcheck // Best-effort process wait
 			return
-		}
-		if !read {
-			timer := time.NewTimer(a.opts.BackpressurePollInterval)
-			select {
-			case <-a.ctx.Done():
-				timer.Stop()
-				_ = a.proc.Detach()  //nolint:errcheck // Best-effort process detach
-				_, _ = a.proc.Wait() //nolint:errcheck // Best-effort process wait
-				return
-			case <-timer.C:
-				continue
-			}
 		}
 
 		n, err := a.proc.Read(buf)

@@ -169,6 +169,71 @@ const deleting = createPending()
 // matched to a session rather than to a path.
 let nextTabId = 1
 
+const editorRefs = new Map<number, { getContent: () => string; setContent?: (value: string, saved?: string) => void }>()
+const initialEditorText = new Map<number, string>()
+
+function setEditorRef(tabId: number, el: unknown): void {
+  if (el && typeof (el as { getContent?: unknown }).getContent === 'function') {
+    editorRefs.set(tabId, el as { getContent: () => string; setContent?: (value: string, saved?: string) => void })
+  } else {
+    const prev = editorRefs.get(tabId)
+    const surviving = tabs.value.find((candidate) => candidate.id === tabId)
+    if (prev && surviving) {
+      // Preserve unsaved draft text if the editor temporarily unmounts while
+      // its tab remains open (e.g., active tab cleared by discardHostDrafts).
+      const content = prev.getContent()
+      surviving.text = content
+      initialEditorText.set(tabId, content)
+    } else if (!surviving) {
+      initialEditorText.delete(tabId)
+    }
+    editorRefs.delete(tabId)
+  }
+}
+
+function attachLiveText(tab: OpenFile): OpenFile {
+  let stored = tab.text
+  if (!initialEditorText.has(tab.id) && editable(tab.name, tab.size, tab.binary)) {
+    initialEditorText.set(tab.id, stored)
+  }
+  const wrapped: OpenFile = { ...tab }
+  Object.defineProperty(wrapped, 'text', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const editor = editorRefs.get(wrapped.id)
+      return editor ? editor.getContent() : stored
+    },
+    set(val: string) {
+      stored = val
+    },
+  })
+  return wrapped
+}
+
+function syncTabText(tab: OpenFile): OpenFile {
+  const editor = editorRefs.get(tab.id)
+  if (!editor) return tab
+  tab.text = editor.getContent()
+  return tab
+}
+
+function onTabDirtyChange(tabId: number, isD: boolean): void {
+  const tab = tabs.value.find((candidate) => candidate.id === tabId)
+  if (tab && tab.dirty !== isD) {
+    tab.dirty = isD
+  }
+}
+
+function toggleMarkdownView(tab: OpenFile): void {
+  if (activeIsMarkdownSource.value) {
+    syncTabText(tab)
+    markdownView.set(tab.path, 'preview')
+  } else {
+    markdownView.set(tab.path, 'source')
+  }
+}
+
 const active = computed(() => {
   if (activeTabId.value !== null) {
     const found = tabs.value.find((tab) => tab.id === activeTabId.value)
@@ -392,10 +457,19 @@ const saveButtonTitle = computed(() => {
 })
 
 function discardHostDrafts(targetHostId: string) {
+  const activeWasOnTarget = active.value !== null && (active.value.hostId ?? 'local') === targetHostId
+  for (const t of tabs.value) {
+    if ((t.hostId ?? 'local') === targetHostId) {
+      initialEditorText.delete(t.id)
+    } else {
+      syncTabText(t)
+    }
+  }
   tabs.value = tabs.value.filter((t) => (t.hostId ?? 'local') !== targetHostId)
-  if ((active.value?.hostId ?? 'local') === targetHostId) {
-    activePath.value = null
-    activeTabId.value = null
+  if (activeWasOnTarget) {
+    const fallback = tabs.value[tabs.value.length - 1] ?? null
+    activePath.value = fallback?.path ?? null
+    activeTabId.value = fallback?.id ?? null
   }
 }
 
@@ -496,7 +570,7 @@ function openWithoutReading(
     size,
     binary,
   }
-  tabs.value = [...tabs.value, newTab]
+  tabs.value = [...tabs.value, attachLiveText(newTab)]
   if (host.value === targetHostId) {
     activePath.value = at
     activeTabId.value = newTab.id
@@ -511,7 +585,7 @@ function openWithoutReading(
  * the size is true the file presents as information with a download action --
  * which is what the specification asks for above the bound. */
 function onImageTooLarge(path: string, size: number) {
-  tabs.value = tabs.value.map((tab) => (tab.path === path ? { ...tab, size } : tab))
+  tabs.value = tabs.value.map((tab) => (tab.path === path ? attachLiveText({ ...tab, size }) : tab))
   emit('notice', t('files.fileTooLargeForView', { name: basename(path), size: formatSize(size) }), 'warning')
 }
 
@@ -754,7 +828,7 @@ async function openFile(entry: Entry, path: string) {
       size,
       binary: contents.binary,
     }
-    tabs.value = [...tabs.value, newTab]
+    tabs.value = [...tabs.value, attachLiveText(newTab)]
     if (host.value === targetHostId) {
       activePath.value = at
       activeTabId.value = newTab.id
@@ -862,6 +936,7 @@ async function save(
   const ticket = (saveTickets.get(tab.id) ?? 0) + 1
   saveTickets.set(tab.id, ticket)
 
+  syncTabText(tab)
   const request = beginSave(tab, force, allowOtherNames)
   saving.begin(request.path, tabHost)
   try {
@@ -872,8 +947,11 @@ async function save(
     if (currentTabAfterSave && currentTabAfterSave.connectionRevision !== tab.connectionRevision) {
       return
     }
+    if (currentTabAfterSave) {
+      syncTabText(currentTabAfterSave)
+    }
     const settled = settleSave(tabs.value, request, stamp, renaming.isPending(request.path, tabHost))
-    tabs.value = settled.files
+    tabs.value = settled.files.map((f) => (f.id === tab.id ? attachLiveText(f) : f))
     if (settled.outcome === 'raced') {
       emit(
         'notice',
@@ -998,8 +1076,9 @@ async function reconcile(id: number) {
       return
     }
 
+    syncTabText(currentTab)
     let discardEdits = false
-    if (currentTab.text !== currentTab.saved && contents.text !== currentTab.text) {
+    if (isDirty(currentTab) && contents.text !== currentTab.text) {
       discardEdits = window.confirm(
         t('files.reconcileDiscardPrompt', { name: currentTab.name }),
       )
@@ -1008,13 +1087,17 @@ async function reconcile(id: number) {
     const result = reconcileTab(currentTab, contents, discardEdits)
     tabs.value = tabs.value.map((t) =>
       t.id === id
-        ? {
+        ? attachLiveText({
             ...result.file,
             revision: currentRev,
             connectionRevision: currentConnRev,
-          }
+          })
         : t,
     )
+    if (result.outcome === 'reloaded') {
+      initialEditorText.set(id, result.file.text)
+      editorRefs.get(id)?.setContent?.(result.file.text, result.file.saved)
+    }
 
     if (result.outcome === 'matched') {
       emit('notice', t('files.reconcileClean', { name: currentTab.name }), 'info')
@@ -1331,7 +1414,7 @@ function retargetTabs(
     .map((tab) => {
       const destination = moving.get(tab.id)
       if (destination === undefined) return tab
-      return { ...tab, path: destination, name: tab.path === path ? name : tab.name }
+      return attachLiveText({ ...tab, path: destination, name: tab.path === path ? name : tab.name })
     })
   for (const tab of unread) void readRenamedTab(tab.id, tab.path)
 
@@ -1384,15 +1467,17 @@ async function readRenamedTab(id: number, path: string) {
     const live = liveTab(id)
     if (!live || live.path !== path || live.binary !== null || live.text !== live.saved) return
     if (live.connectionRevision !== tabConnRev) return
+    initialEditorText.set(id, contents.text)
     tabs.value = tabs.value.map((t) =>
       t.id === id
-        ? {
+        ? attachLiveText({
             ...t,
             text: contents.text,
             saved: contents.text,
+            dirty: false,
             stamp: contents.stamp,
             binary: contents.binary,
-          }
+          })
         : t,
     )
   } catch (err) {
@@ -1884,7 +1969,7 @@ defineExpose({
               v-if="preview === 'markdown'"
               class="fm__btn"
               type="button"
-              @click="markdownView.set(active.path, activeIsMarkdownSource ? 'preview' : 'source')"
+              @click="toggleMarkdownView(active)"
             >{{ activeIsMarkdownSource ? t('files.previewMarkdown') : t('files.sourceMarkdown') }}</button>
             <span class="fm__spacer"></span>
             <span v-if="isDirty(active)" class="fm__dirty" role="status">{{ t('files.dirtyIndicator') }}</span>
@@ -1953,7 +2038,13 @@ defineExpose({
               :key="tab.id"
               class="fm__editor"
             >
-              <CodeEditor v-model="tab.text" :active="tab.id === active?.id && editorVisible" />
+              <CodeEditor
+                :ref="(el) => setEditorRef(tab.id, el)"
+                :model-value="initialEditorText.get(tab.id) ?? tab.saved"
+                :saved-value="tab.saved"
+                :active="tab.id === active?.id && editorVisible"
+                @dirty-change="(d) => onTabDirtyChange(tab.id, d)"
+              />
             </div>
           </div>
         </template>

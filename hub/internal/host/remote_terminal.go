@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AK12-Official/visual-tmux-client/hub/internal/terminal"
@@ -15,15 +16,16 @@ import (
 
 // RemoteProcess implements terminal.Process over an SSH PTY session.
 type RemoteProcess struct {
-	conn     *ManagedConn
-	session  *ssh.Session
-	stdin    io.WriteCloser
-	stdout   io.Reader
-	mu       sync.Mutex
-	closed   bool
-	waitOnce sync.Once
-	exitCode *int
-	waitErr  error
+	conn      *ManagedConn
+	session   *ssh.Session
+	stdin     io.WriteCloser
+	stdout    io.Reader
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+	waitOnce  sync.Once
+	exitCode  *int
+	waitErr   error
 }
 
 // RemoteProcessFactory creates remote PTY-attached processes for terminal sessions.
@@ -197,41 +199,39 @@ func (p *RemoteProcess) Read(b []byte) (int, error) {
 }
 
 func (p *RemoteProcess) Write(b []byte) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.stdin == nil {
+	if p.closed.Load() || p.stdin == nil {
 		return 0, io.ErrClosedPipe
 	}
 	return p.stdin.Write(b)
 }
 
 func (p *RemoteProcess) Resize(cols, rows int) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.session == nil {
+	if p.closed.Load() || p.session == nil {
 		return nil
 	}
 	return p.session.WindowChange(rows, cols)
 }
 
 func (p *RemoteProcess) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return nil
-	}
-	p.closed = true
-	var errs []error
-	if p.stdin != nil {
-		errs = append(errs, p.stdin.Close())
-	}
-	if p.session != nil {
-		errs = append(errs, p.session.Close())
-	}
-	if p.conn != nil {
-		errs = append(errs, p.conn.Close())
-	}
-	return errors.Join(errs...)
+	p.closeOnce.Do(func() {
+		p.closed.Store(true)
+		var errs []error
+		if p.conn != nil {
+			// Closing the dedicated SSH transport first unblocks any stalled
+			// stdin.Write or WindowChange on half-open TCP and tears down all
+			// channels cleanly via mux.loop without racing on ssh.Channel.sentEOF.
+			errs = append(errs, p.conn.Close())
+		} else {
+			if p.stdin != nil {
+				errs = append(errs, p.stdin.Close())
+			}
+			if p.session != nil {
+				errs = append(errs, p.session.Close())
+			}
+		}
+		p.closeErr = errors.Join(errs...)
+	})
+	return p.closeErr
 }
 
 func (p *RemoteProcess) Detach() error {

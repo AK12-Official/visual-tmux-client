@@ -638,3 +638,63 @@ func TestManagerCloseHost(t *testing.T) {
 		t.Fatalf("expected 0 remaining attachments, got %d", mgr.ActiveCount())
 	}
 }
+
+func TestOutputQueueWaitReadableEventDriven(t *testing.T) {
+	// Zero/invalid watermarks must be defaulted safely without deadlocking.
+	zeroQ := NewOutputQueue(0, 0)
+	if !zeroQ.WaitReadable() {
+		t.Fatal("expected zero-watermark queue to be readable when empty")
+	}
+
+	q := NewOutputQueue(1024, 256)
+
+	// Push above high-water mark so WaitReadable pauses.
+	q.Push(make([]byte, 1024))
+
+	woke := make(chan bool, 1)
+	go func() {
+		woke <- q.WaitReadable()
+	}()
+
+	// Must remain blocked while bytes >= lowWater
+	select {
+	case <-woke:
+		t.Fatal("WaitReadable woke prematurely while above high-water")
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Pop drops bytes to 0 (< lowWater) and must wake WaitReadable promptly.
+	start := time.Now()
+	_, ok := q.Pop()
+	if !ok {
+		t.Fatal("expected Pop to return chunk")
+	}
+
+	select {
+	case canRead := <-woke:
+		if !canRead {
+			t.Fatal("expected WaitReadable to return true after drain")
+		}
+		if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+			t.Fatalf("WaitReadable took too long to wake: %v", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WaitReadable did not wake after Pop drained below lowWater")
+	}
+
+	// Closing while paused must also wake immediately with false.
+	q.Push(make([]byte, 1024))
+	go func() {
+		woke <- q.WaitReadable()
+	}()
+	time.Sleep(10 * time.Millisecond)
+	q.CloseAbnormal()
+	select {
+	case canRead := <-woke:
+		if canRead {
+			t.Fatal("expected WaitReadable to return false when closed")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WaitReadable did not wake on CloseAbnormal")
+	}
+}

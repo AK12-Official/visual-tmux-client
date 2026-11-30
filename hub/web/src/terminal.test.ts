@@ -683,3 +683,117 @@ test('I18N-R4-03: terminal exit control message passes exit_code and clipboard n
   }
 })
 
+test('TerminalSession buffers background frames, preserves activity, and flushes/repaints on activation', async () => {
+  setConfig(nonDefaultConfig)
+  const originalResizeObserver = globalThis.ResizeObserver
+  const originalWebSocket = globalThis.WebSocket
+  const originalLocation = globalThis.location
+  const originalFetch = globalThis.fetch
+
+  class MockResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  let activeWs: any = null
+  const sentMessages: any[] = []
+  class MockWebSocket {
+    static OPEN = 1
+    binaryType = 'arraybuffer'
+    readyState = 1
+    onopen: (() => void) | null = null
+    onmessage: ((ev: { data: any }) => void) | null = null
+    onclose: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor() {
+      activeWs = this
+      queueMicrotask(() => this.onopen?.())
+    }
+    close() {
+      this.readyState = 3
+    }
+    send(data: any) {
+      sentMessages.push(data)
+    }
+  }
+
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+  globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket
+  globalThis.location = { protocol: 'http:', host: 'localhost:7690' } as Location
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ ticket: 'tk-bg' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+
+  let activityCount = 0
+  const session = new TerminalSession(
+    { clientWidth: 640, clientHeight: 480 } as HTMLElement,
+    'bg-test',
+    {
+      onState: () => {},
+      onNotice: () => {},
+      onActivity: () => {
+        activityCount++
+      },
+    },
+    16,
+    'local',
+  )
+
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    assert.ok(activeWs, 'WebSocket should be connected')
+
+    const termAny = (session as any).term
+    const writes: Uint8Array[] = []
+    termAny.write = (data: Uint8Array) => {
+      writes.push(data)
+    }
+    let focusCount = 0
+    termAny.focus = () => {
+      focusCount++
+    }
+
+    // Background mode: binary frames must NOT call term.write immediately, but MUST fire onActivity
+    session.setActive(false)
+    const msg1 = new TextEncoder().encode('hello ')
+    const msg2 = new TextEncoder().encode('world')
+    activeWs.onmessage?.({ data: msg1.buffer })
+    activeWs.onmessage?.({ data: msg2.buffer })
+
+    assert.equal(writes.length, 0, 'background terminal must defer term.write calls')
+    assert.ok(activityCount >= 1, 'background terminal must still report activity')
+
+    // Re-activating flushes buffered bytes in one write and focuses
+    session.setActive(true)
+    assert.equal(writes.length, 1, 'activation should flush merged buffered chunks')
+    assert.equal(new TextDecoder().decode(writes[0]), 'hello world')
+    assert.equal(focusCount, 1, 'activation should focus terminal')
+
+    // Overflow test: send > 256 KiB while backgrounded
+    writes.length = 0
+    sentMessages.length = 0
+    session.setActive(false)
+    const bigChunk = new Uint8Array(100 * 1024).fill(65)
+    for (let i = 0; i < 4; i++) {
+      activeWs.onmessage?.({ data: bigChunk.buffer })
+    }
+    assert.equal(writes.length, 0, 'overflowing background terminal must not write while hidden')
+
+    session.setActive(true)
+    assert.equal(writes.length, 1, 'flushes bounded tail after overflow')
+    assert.ok(writes[0].byteLength <= 256 * 1024, 'buffered flush must stay within 256 KiB cap')
+    const resizeMsgs = sentMessages.filter((m) => typeof m === 'string' && m.includes('"type":"resize"'))
+    assert.ok(resizeMsgs.length >= 2, 'overflow activation should trigger a resize repaint cycle')
+  } finally {
+    session.dispose()
+    globalThis.ResizeObserver = originalResizeObserver
+    globalThis.WebSocket = originalWebSocket
+    globalThis.location = originalLocation
+    globalThis.fetch = originalFetch
+    resetConfigForTest()
+  }
+})
+
+

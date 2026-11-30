@@ -11,17 +11,35 @@
 // away from.
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { EditorView, basicSetup } from 'codemirror'
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, type Text } from '@codemirror/state'
 import { getLocale, onLocaleChange } from '../../i18n/index'
 import { cmPhrases } from '../../i18n/editorPhrases'
 
-const props = defineProps<{ modelValue: string; active?: boolean }>()
-const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>()
+const props = defineProps<{ modelValue: string; savedValue?: string; active?: boolean }>()
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: string): void
+  (e: 'dirty-change', dirty: boolean): void
+}>()
 
 const host = ref<HTMLElement | null>(null)
 let view: EditorView | null = null
 const phraseCompartment = new Compartment()
 let unregisterLocale: (() => void) | null = null
+let savedText = props.savedValue ?? props.modelValue
+let savedDoc: Text | null = null
+let suppressDirtyEmit = false
+
+function computeDirty(doc: Text): boolean {
+  if (doc.length !== savedText.length) return true
+  if (savedDoc && typeof doc.eq === 'function') {
+    return !doc.eq(savedDoc)
+  }
+  const same = doc.toString() === savedText
+  if (same) {
+    savedDoc = doc
+  }
+  return !same
+}
 
 onMounted(() => {
   if (!host.value) return
@@ -33,10 +51,18 @@ onMounted(() => {
       basicSetup,
       phraseCompartment.of(EditorState.phrases.of(cmPhrases[currentLoc] ?? {})),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) emit('update:modelValue', update.state.doc.toString())
+        if (!update.docChanged || suppressDirtyEmit) return
+        if (props.savedValue !== undefined) {
+          emit('dirty-change', computeDirty(update.state.doc))
+        } else {
+          emit('update:modelValue', update.state.doc.toString())
+        }
       }),
     ],
   })
+
+  savedText = props.savedValue ?? props.modelValue
+  savedDoc = props.modelValue === savedText ? view.state.doc : null
 
   unregisterLocale = onLocaleChange((locale) => {
     if (view) {
@@ -48,17 +74,72 @@ onMounted(() => {
 })
 
 watch(
+  () => props.savedValue,
+  (nextSaved) => {
+    if (nextSaved === undefined) return
+    savedText = nextSaved
+    if (!view) return
+    const doc = view.state.doc
+    if (doc.length === savedText.length && doc.toString() === savedText) {
+      savedDoc = doc
+      emit('dirty-change', false)
+    } else {
+      savedDoc = null
+      emit('dirty-change', true)
+    }
+  },
+)
+
+watch(
   () => props.modelValue,
   (value) => {
     if (!view) return
-    const current = view.state.doc.toString()
-    // Only replace the document when the change came from somewhere other than
-    // this editor. Writing back what a keystroke just produced would rebuild the
-    // document on every character and lose the cursor.
-    if (current === value) return
-    view.dispatch({ changes: { from: 0, to: current.length, insert: value } })
+    const doc = view.state.doc
+    // Fast length check before flattening; only replace when externally updated.
+    if (doc.length === value.length && doc.toString() === value) return
+    suppressDirtyEmit = true
+    try {
+      view.dispatch({ changes: { from: 0, to: doc.length, insert: value } })
+      if (props.savedValue !== undefined) {
+        savedDoc = value === savedText ? view.state.doc : null
+      }
+    } finally {
+      suppressDirtyEmit = false
+    }
+    if (props.savedValue !== undefined) {
+      emit('dirty-change', computeDirty(view.state.doc))
+    }
   },
 )
+
+function getContent(): string {
+  return view ? view.state.doc.toString() : props.modelValue
+}
+
+function setContent(value: string, saved?: string): void {
+  if (saved !== undefined) {
+    savedText = saved
+  }
+  if (!view) return
+  const doc = view.state.doc
+  suppressDirtyEmit = true
+  try {
+    if (doc.length !== value.length || doc.toString() !== value) {
+      view.dispatch({ changes: { from: 0, to: doc.length, insert: value } })
+    }
+    savedDoc = value === savedText ? view.state.doc : null
+  } finally {
+    suppressDirtyEmit = false
+  }
+  if (props.savedValue !== undefined) {
+    emit('dirty-change', computeDirty(view.state.doc))
+  }
+}
+
+defineExpose({
+  getContent,
+  setContent,
+})
 
 // An instance that is not on screen has no dimensions, so it cannot measure
 // itself -- and CodeMirror's own sizing follows the element it is given. Showing

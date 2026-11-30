@@ -1397,3 +1397,293 @@ test('R5-W2: late session create response from old connection revision does not 
     w.unmount()
   }
 })
+
+
+test('bounded LRU terminal panel pool unmounts retired sessions and caps live panels at 8', async () => {
+  const origFetch = globalThis.fetch
+  const origWS = globalThis.WebSocket
+  const origRO = globalThis.ResizeObserver
+
+  let openSockets = 0
+  class CountingWS {
+    static OPEN = 1
+    binaryType = 'arraybuffer'
+    readyState = 1
+    onopen: (() => void) | null = null
+    onmessage: ((ev: { data: any }) => void) | null = null
+    onclose: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor() {
+      openSockets++
+      queueMicrotask(() => this.onopen?.())
+    }
+    send() {}
+    close() {
+      if (this.readyState !== 3) {
+        this.readyState = 3
+        openSockets--
+      }
+    }
+  }
+  globalThis.WebSocket = CountingWS as unknown as typeof WebSocket
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+
+  let sessions: Array<{ name: string; windows: number; attached: number; created: number }> = []
+  let seq = 0
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input)
+    const method = (init?.method || 'GET').toUpperCase()
+    if (url.endsWith('/api/hosts')) {
+      return json({
+        hosts: [{ id: 'local', name: 'Local', revision: 1, connectionRevision: 1, trusted: true }],
+      })
+    }
+    if (url.endsWith('/api/host-settings')) {
+      return json({ defaultHostId: 'local', revision: 1 })
+    }
+    if (url.includes('/api/hosts/local/sessions') && method === 'GET') {
+      return json({ sessions })
+    }
+    if (url.includes('/api/hosts/local/sessions') && method === 'POST') {
+      const s = { name: `churn-${++seq}`, windows: 1, attached: 0, created: 1000 + seq }
+      sessions = [...sessions, s]
+      return json(s, 201)
+    }
+    const delMatch = url.match(/\/api\/hosts\/local\/sessions\/([^/?]+)/)
+    if (delMatch && method === 'DELETE') {
+      const name = decodeURIComponent(delMatch[1])
+      sessions = sessions.filter((s) => s.name !== name)
+      return new Response(null, { status: 204 })
+    }
+    if (url.endsWith('/api/ws-ticket') && method === 'POST') {
+      return json({ ticket: `tk-${seq}` })
+    }
+    return json({}, 404)
+  }
+
+  const w = mount(App)
+  const settle = async () => {
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 8))
+  }
+
+  try {
+    await settle()
+
+    // 1. 50 create+kill cycles must leave 0 mounted TerminalViews and 0 open WebSockets
+    for (let i = 0; i < 50; i++) {
+      w.findComponent({ name: 'SessionList' }).vm.$emit('create')
+      await settle()
+      const currentName = sessions[sessions.length - 1]?.name
+      assert.ok(currentName)
+      w.findComponent({ name: 'SessionList' }).vm.$emit('kill', currentName)
+      await settle()
+    }
+    assert.equal(w.findAllComponents({ name: 'TerminalView' }).length, 0, 'killed sessions must unmount immediately')
+    assert.equal(openSockets, 0, 'all killed session sockets must be closed')
+
+    // 2. Opening 10 live sessions must cap mounted TerminalViews & open WebSockets at 8 (LRU eviction)
+    for (let i = 0; i < 10; i++) {
+      w.findComponent({ name: 'SessionList' }).vm.$emit('create')
+      await settle()
+    }
+    assert.equal(w.findAllComponents({ name: 'TerminalView' }).length, 8, 'open panel pool must cap at 8')
+    assert.equal(openSockets, 8, 'evicted panels must close their WebSockets')
+  } finally {
+    w.unmount()
+    globalThis.fetch = origFetch
+    globalThis.WebSocket = origWS
+    globalThis.ResizeObserver = origRO
+  }
+})
+
+test('host connectionRevision change and inactive-host panel exit unmount orphaned TerminalViews', async () => {
+  const origFetch = globalThis.fetch
+  const origWS = globalThis.WebSocket
+  const origRO = globalThis.ResizeObserver
+
+  let openSockets = 0
+  const socketsByUrl: Record<string, any> = {}
+  class TrackedWS {
+    static OPEN = 1
+    binaryType = 'arraybuffer'
+    readyState = 1
+    onopen: (() => void) | null = null
+    onmessage: ((ev: { data: any }) => void) | null = null
+    onclose: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor(url: string) {
+      openSockets++
+      socketsByUrl[url] = this
+      queueMicrotask(() => this.onopen?.())
+    }
+    send() {}
+    close() {
+      if (this.readyState !== 3) {
+        this.readyState = 3
+        openSockets--
+      }
+    }
+  }
+  globalThis.WebSocket = TrackedWS as unknown as typeof WebSocket
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+
+  let hostAConnRev = 1
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input)
+    const method = (init?.method || 'GET').toUpperCase()
+    if (url.endsWith('/api/hosts')) {
+      return json({
+        hosts: [
+          { id: 'host-a', name: 'Host A', revision: hostAConnRev, connectionRevision: hostAConnRev, trusted: true },
+          { id: 'host-b', name: 'Host B', revision: 1, connectionRevision: 1, trusted: true },
+        ],
+      })
+    }
+    if (url.endsWith('/api/host-settings')) {
+      return json({ defaultHostId: 'host-a', revision: 1 })
+    }
+    if (url.includes('/api/hosts/host-a/sessions') && method === 'GET') {
+      return json({ sessions: [{ name: 'dev-a', windows: 1, attached: 0, created: 1000 }] })
+    }
+    if (url.includes('/api/hosts/host-b/sessions') && method === 'GET') {
+      return json({ sessions: [{ name: 'dev-b', windows: 1, attached: 0, created: 1000 }] })
+    }
+    if (url.endsWith('/api/ws-ticket') && method === 'POST') {
+      return json({ ticket: 'tk-1' })
+    }
+    return json({}, 404)
+  }
+
+  const w = mount(App)
+  const settle = async () => {
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 20))
+  }
+
+  try {
+    await settle()
+    // Select dev-a on host-a
+    w.findComponent({ name: 'SessionList' }).vm.$emit('select', 'dev-a')
+    await settle()
+    assert.equal(openSockets, 1)
+
+    // Switch to host-b and select dev-b
+    const hostSelect = w.find<HTMLSelectElement>('.app__host-select')
+    await hostSelect.setValue('host-b')
+    await settle()
+    w.findComponent({ name: 'SessionList' }).vm.$emit('select', 'dev-b')
+    await settle()
+    assert.equal(openSockets, 2)
+
+    // Simulate host-a's dev-a exiting while user is viewing host-b -> must auto-prune panel
+    const hostAUrl = Object.keys(socketsByUrl).find((u) => u.includes('/ws/host-a/dev-a'))
+    assert.ok(hostAUrl)
+    socketsByUrl[hostAUrl].onmessage?.({ data: JSON.stringify({ type: 'exit', code: 0 }) })
+    await settle()
+    assert.equal(w.findAllComponents({ name: 'TerminalView' }).length, 1, 'ended panel on inactive host must unmount')
+    assert.equal(openSockets, 1)
+
+    // Switch back to host-a, attach dev-a, then bump connectionRevision -> must tear down old panel
+    await hostSelect.setValue('host-a')
+    await settle()
+    w.findComponent({ name: 'SessionList' }).vm.$emit('select', 'dev-a')
+    await settle()
+    assert.equal(openSockets, 2)
+
+    hostAConnRev = 2
+    w.findComponent({ name: 'HostManagerModal' }).vm.$emit('hosts-changed')
+    await settle()
+    const hostAPanels = w.findAllComponents({ name: 'TerminalView' }).filter((c) => c.props('hostId') === 'host-a')
+    assert.equal(hostAPanels.length, 0, 'connectionRevision change must unmount all panels for that host')
+    assert.equal(openSockets, 1, 'old host-a socket must be closed on connectionRevision change')
+  } finally {
+    w.unmount()
+    globalThis.fetch = origFetch
+    globalThis.WebSocket = origWS
+    globalThis.ResizeObserver = origRO
+  }
+})
+
+
+test('session polling prevents overlapping in-flight requests and pauses while document is hidden', async () => {
+  const origFetch = globalThis.fetch
+  const fastConfig: ClientConfig = {
+    ...testConfig,
+    web: { ...testConfig.web, session_poll_interval: 30 },
+  }
+  setConfig(fastConfig)
+
+  let listCalls = 0
+  let inFlight = 0
+  let maxConcurrent = 0
+  let resolveSlowPoll: ((r: Response) => void) | null = null
+
+  globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input)
+    if (url.endsWith('/api/hosts')) {
+      return json({
+        hosts: [{ id: 'local', name: 'Local', revision: 1, connectionRevision: 1, trusted: true }],
+      })
+    }
+    if (url.endsWith('/api/host-settings')) {
+      return json({ defaultHostId: 'local', revision: 1 })
+    }
+    if (url.includes('/api/hosts/local/sessions')) {
+      listCalls++
+      inFlight++
+      if (inFlight > maxConcurrent) maxConcurrent = inFlight
+      if (listCalls === 2) {
+        // Hold second poll longer than poll interval (30ms) to verify no overlap
+        return new Promise<Response>((resolve) => {
+          resolveSlowPoll = (resp) => {
+            inFlight--
+            resolve(resp)
+          }
+        })
+      }
+      inFlight--
+      return json({ sessions: [] })
+    }
+    return json({}, 404)
+  }
+
+  let hidden = false
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    get: () => hidden,
+  })
+
+  const w = mount(App)
+  try {
+    // Wait for initial poll + second (slow) poll to start and stay in flight > 3x interval
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(maxConcurrent, 1, 'polling must never launch overlapping in-flight listSessions requests')
+    assert.ok(resolveSlowPoll !== null, 'slow poll should be in flight')
+
+    // Hide document before releasing slow poll -> subsequent timer must pause
+    hidden = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    resolveSlowPoll!(json({ sessions: [] }))
+    await new Promise((r) => setTimeout(r, 100))
+    const callsWhileHidden = listCalls
+    assert.equal(callsWhileHidden, 2, 'polling must pause while document.hidden is true')
+
+    // Becoming visible again triggers an immediate refresh
+    hidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    await new Promise((r) => setTimeout(r, 25))
+    assert.ok(listCalls > callsWhileHidden, 'returning to visible must immediately refresh sessions')
+  } finally {
+    hidden = false
+    w.unmount()
+    globalThis.fetch = origFetch
+  }
+})

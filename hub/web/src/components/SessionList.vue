@@ -82,8 +82,10 @@ watch(
   },
 )
 
+const pinnedSet = computed(() => new Set(order.value.pinned))
+
 function isPinned(name: string): boolean {
-  return order.value.pinned.includes(name)
+  return pinnedSet.value.has(name)
 }
 
 // Pinning is a flag plus "move to the very front", so a freshly pinned
@@ -145,12 +147,31 @@ function onDrop(target: string): void {
 
 // Dragging is convenient with a pointer, but must not be the only way to
 // reorder. These controls move within the pinned or unpinned group because
-// pinning deliberately fixes the group boundary.
+// pinning deliberately fixes the group boundary. Eligibility is precomputed in
+// one O(N) pass rather than filtering per row on every render.
+const moveEligibility = computed(() => {
+  const map: Record<string, { up: boolean; down: boolean }> = Object.create(null)
+  const pinnedGroup: string[] = []
+  const unpinnedGroup: string[] = []
+  for (const s of ordered.value) {
+    if (pinnedSet.value.has(s.name)) {
+      pinnedGroup.push(s.name)
+    } else {
+      unpinnedGroup.push(s.name)
+    }
+  }
+  for (const group of [pinnedGroup, unpinnedGroup]) {
+    for (let i = 0; i < group.length; i++) {
+      map[group[i]] = { up: i > 0, down: i < group.length - 1 }
+    }
+  }
+  return map
+})
+
 function canMove(name: string, delta: -1 | 1): boolean {
-  const pinned = isPinned(name)
-  const group = ordered.value.filter((s) => isPinned(s.name) === pinned)
-  const index = group.findIndex((s) => s.name === name)
-  return index >= 0 && index + delta >= 0 && index + delta < group.length
+  const entry = moveEligibility.value[name]
+  if (!entry) return false
+  return delta === -1 ? entry.up : entry.down
 }
 
 function moveBy(name: string, delta: -1 | 1): void {
