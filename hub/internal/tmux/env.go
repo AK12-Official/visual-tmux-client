@@ -30,10 +30,16 @@ func FilterEnv(env []string, drop ...string) []string {
 	return out
 }
 
+// CommandEnv returns the process environment with hub secrets and tmux nesting
+// variables removed, plus a UTF-8 locale fallback when none is configured.
+func CommandEnv() []string {
+	return ensureUTF8Locale(ScrubbedEnv())
+}
+
 // ChildEnv returns an environment for attached session processes with hub secrets removed,
 // TERM pinned to xterm-256color, and a UTF-8 locale fallback when none is configured.
 func ChildEnv() []string {
-	return ensureUTF8Locale(append(ScrubbedEnv(), "TERM=xterm-256color"))
+	return append(CommandEnv(), "TERM=xterm-256color")
 }
 
 func ensureUTF8Locale(env []string) []string {

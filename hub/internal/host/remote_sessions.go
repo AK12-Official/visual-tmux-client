@@ -63,7 +63,7 @@ func (b *RemoteSessionBackend) exec(
 	sshSession.Stdout = &outBuf
 	sshSession.Stderr = &errBuf
 
-	fullArgs := append([]string{b.tmuxPath}, args...)
+	fullArgs := append([]string{b.tmuxPath, "-u"}, args...)
 	cmdText := EncodePOSIXCommand(fullArgs...)
 
 	startErr := sshSession.Start(cmdText)

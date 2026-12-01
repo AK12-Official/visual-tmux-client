@@ -157,6 +157,9 @@ export class TerminalSession {
       // The unicode API (unicode11 addon + term.unicode.activeVersion) is a
       // proposed API in xterm 6.x; accessing it throws unless this is set.
       allowProposedApi: true,
+      // On macOS, xterm.js ignores Shift+drag when mouse tracking is active
+      // and requires Option+drag with this flag enabled to force selection.
+      macOptionClickForcesSelection: true,
       scrollback: termCfg.scrollback,
       // WebKitGTK can resolve ui-monospace or an unavailable named font to a
       // proportional fallback before reaching the end of a font stack. xterm

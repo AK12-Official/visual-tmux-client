@@ -57,18 +57,20 @@ func NewClient(tmuxPath, socket string) *Client {
 	return c
 }
 
-// Exec runs a tmux command with the given arguments, using a scrubbed environment.
+// Exec runs a tmux command with the given arguments, using a scrubbed UTF-8 environment.
 func (c *Client) Exec(ctx context.Context, args ...string) (stdout, stderr string, exitCode int, err error) {
 	if c.err != nil {
 		return "", "", 0, c.err
 	}
-	full := args
+	full := make([]string, 0, len(args)+3)
+	full = append(full, "-u")
 	if c.socket != "" {
-		full = append([]string{"-L", c.socket}, args...)
+		full = append(full, "-L", c.socket)
 	}
+	full = append(full, args...)
 
 	cmd := exec.CommandContext(ctx, c.path, full...)
-	cmd.Env = ScrubbedEnv()
+	cmd.Env = CommandEnv()
 
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf

@@ -353,3 +353,57 @@ func TestAttachCommandUTF8(t *testing.T) {
 		t.Fatalf("expected -u before attach-session in %v", cmd.Args)
 	}
 }
+
+func TestChineseSessionNameWithoutLocale(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{
+			name: "empty locale",
+			env:  map[string]string{"LANG": "", "LC_ALL": "", "LC_CTYPE": ""},
+		},
+		{
+			name: "C locale",
+			env:  map[string]string{"LANG": "C", "LC_ALL": "C", "LC_CTYPE": "C"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			c := newTestClient(t)
+			ctx := context.Background()
+
+			name := "中文会话"
+			sess, err := c.Create(ctx, name)
+			if err != nil {
+				t.Fatalf("Create(%q) failed: %v", name, err)
+			}
+			if sess.Name != name {
+				t.Fatalf("Create(%q): got name %q", name, sess.Name)
+			}
+			if !c.HasSession(ctx, name) {
+				t.Fatalf("HasSession(%q) returned false", name)
+			}
+			sessions, err := c.List(ctx)
+			if err != nil {
+				t.Fatalf("List failed: %v", err)
+			}
+			if len(sessions) != 1 || sessions[0].Name != name {
+				t.Fatalf("List: got %+v, want single session %q", sessions, name)
+			}
+
+			renamed := "重命名会话"
+			if err := c.Rename(ctx, name, renamed); err != nil {
+				t.Fatalf("Rename(%q, %q) failed: %v", name, renamed, err)
+			}
+			if !c.HasSession(ctx, renamed) {
+				t.Fatalf("HasSession(%q) after rename returned false", renamed)
+			}
+			if err := c.Kill(ctx, renamed); err != nil {
+				t.Fatalf("Kill(%q) failed: %v", renamed, err)
+			}
+		})
+	}
+}
