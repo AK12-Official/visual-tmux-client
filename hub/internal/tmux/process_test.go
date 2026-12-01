@@ -1,9 +1,12 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPTYProcessConcurrencyAndLifecycle(t *testing.T) {
@@ -76,6 +79,59 @@ func TestProcessSecretIsolation(t *testing.T) {
 	for _, envVar := range cmd.Env {
 		if len(envVar) >= 24 && envVar[:24] == "VISUAL_TMUX_CLIENT_TOKEN" {
 			t.Errorf("found secret token in child command environment: %s", envVar)
+		}
+	}
+}
+
+func TestProcessUTF8OutputWithoutLocale(t *testing.T) {
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_CTYPE", "")
+
+	c := newTestClient(t)
+	ctx := context.Background()
+
+	sessName := "utf8-sess"
+	if _, err := c.Create(ctx, sessName); err != nil {
+		t.Fatalf("Create session failed: %v", err)
+	}
+
+	const want = "中文测试-UTF8-OK"
+	_, stderr, code, err := c.Exec(ctx, "respawn-pane", "-k", "-t", ExactTarget(sessName)+":",
+		"printf '"+want+"\\n'; sleep 5")
+	if err != nil || code != 0 {
+		t.Fatalf("respawn-pane failed: code=%d err=%v stderr=%s", code, err, stderr)
+	}
+
+	proc, err := c.NewProcess(ctx, sessName, 80, 24)
+	if err != nil {
+		t.Fatalf("NewProcess failed: %v", err)
+	}
+	defer proc.Detach() //nolint:errcheck // test cleanup
+
+	outCh := make(chan []byte, 16)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := proc.Read(buf)
+			if n > 0 {
+				cp := append([]byte(nil), buf[:n]...)
+				outCh <- cp
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	var captured bytes.Buffer
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(captured.String(), want) {
+		select {
+		case chunk := <-outCh:
+			captured.Write(chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for UTF-8 output %q; got %q", want, captured.String())
 		}
 	}
 }

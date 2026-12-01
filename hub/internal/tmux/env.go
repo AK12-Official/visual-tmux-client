@@ -30,8 +30,25 @@ func FilterEnv(env []string, drop ...string) []string {
 	return out
 }
 
-// ChildEnv returns an environment for attached session processes with hub secrets removed
-// and TERM pinned to xterm-256color.
+// ChildEnv returns an environment for attached session processes with hub secrets removed,
+// TERM pinned to xterm-256color, and a UTF-8 locale fallback when none is configured.
 func ChildEnv() []string {
-	return append(ScrubbedEnv(), "TERM=xterm-256color")
+	return ensureUTF8Locale(append(ScrubbedEnv(), "TERM=xterm-256color"))
+}
+
+func ensureUTF8Locale(env []string) []string {
+	for _, kv := range env {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "LC_ALL", "LC_CTYPE", "LANG":
+			lower := strings.ToLower(val)
+			if strings.Contains(lower, "utf-8") || strings.Contains(lower, "utf8") {
+				return env
+			}
+		}
+	}
+	return append(env, "LC_CTYPE=en_US.UTF-8")
 }

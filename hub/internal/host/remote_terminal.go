@@ -100,7 +100,7 @@ func startSSHSession(
 		return nil, nil, nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 
-	attachCmd := EncodePOSIXCommand(tmuxPath, "attach-session", "-t", tmux.ExactTarget(sessionName))
+	attachCmd := EncodePOSIXCommand(tmuxPath, "-u", "attach-session", "-t", tmux.ExactTarget(sessionName))
 	if err := sshSession.Start(attachCmd); err != nil {
 		_ = sshSession.Close() //nolint:errcheck // teardown on failure
 		if setupCtx.Err() != nil {
