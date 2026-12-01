@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -323,5 +324,32 @@ func TestNewClient_NotFoundPath(t *testing.T) {
 	}
 	if err := c.Kill(ctx, "test"); !errors.Is(err, session.ErrTmuxNotFound) {
 		t.Errorf("expected Kill to return ErrTmuxNotFound, got %v", err)
+	}
+}
+
+func TestEnsureUTF8Locale(t *testing.T) {
+	noLocale := ensureUTF8Locale([]string{"PATH=/usr/bin", "TERM=xterm-256color"})
+	if !slices.Contains(noLocale, "LC_CTYPE=en_US.UTF-8") {
+		t.Errorf("expected LC_CTYPE=en_US.UTF-8 fallback, got %v", noLocale)
+	}
+
+	withLang := ensureUTF8Locale([]string{"PATH=/usr/bin", "LANG=zh_CN.UTF-8"})
+	if slices.Contains(withLang, "LC_CTYPE=en_US.UTF-8") {
+		t.Errorf("should not override existing UTF-8 LANG, got %v", withLang)
+	}
+
+	withLower := ensureUTF8Locale([]string{"LC_ALL=C.utf8"})
+	if slices.Contains(withLower, "LC_CTYPE=en_US.UTF-8") {
+		t.Errorf("should not override existing utf8 LC_ALL, got %v", withLower)
+	}
+}
+
+func TestAttachCommandUTF8(t *testing.T) {
+	c := newTestClient(t)
+	cmd := c.AttachCommand("demo-session")
+	uIdx := slices.Index(cmd.Args, "-u")
+	attachIdx := slices.Index(cmd.Args, "attach-session")
+	if uIdx < 0 || attachIdx < 0 || uIdx > attachIdx {
+		t.Fatalf("expected -u before attach-session in %v", cmd.Args)
 	}
 }

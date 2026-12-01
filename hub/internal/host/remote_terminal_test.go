@@ -88,6 +88,7 @@ type mockPTYServerState struct {
 	rows, cols      uint32
 	windowResizes   []struct{ cols, rows uint32 }
 	receivedBytes   bytes.Buffer
+	execCommand     string
 	hangChannelOpen bool
 	hangPTY         bool
 	hangExec        bool
@@ -125,7 +126,15 @@ func (s *mockPTYServerState) handleSession(ch ssh.Channel, reqs <-chan *ssh.Requ
 			_ = req.Reply(true, nil) //nolint:errcheck // reply
 
 		case "exec":
+			var cmd string
+			if len(req.Payload) >= 4 {
+				cmdLen := binary.BigEndian.Uint32(req.Payload[:4])
+				if uint32(len(req.Payload)) >= 4+cmdLen {
+					cmd = string(req.Payload[4 : 4+cmdLen])
+				}
+			}
 			s.mu.Lock()
+			s.execCommand = cmd
 			hang := s.hangExec
 			s.mu.Unlock()
 			if hang {
@@ -192,7 +201,12 @@ func TestRemotePTYProcess(t *testing.T) {
 	termType := state.termType
 	cols := state.cols
 	rows := state.rows
+	execCmd := state.execCommand
 	state.mu.Unlock()
+
+	if !strings.Contains(execCmd, "-u") || !strings.Contains(execCmd, "attach-session") {
+		t.Fatalf("expected tmux -u attach-session in exec command, got %q", execCmd)
+	}
 
 	if !ptyOk {
 		t.Fatal("PTY was not requested")

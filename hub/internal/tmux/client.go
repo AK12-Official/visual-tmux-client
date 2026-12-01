@@ -289,10 +289,10 @@ func (c *Client) Kill(ctx context.Context, name string) error {
 	return nil
 }
 
-// AttachCommand builds the exec.Cmd for a pty-backed `tmux attach-session`,
+// AttachCommand builds the exec.Cmd for a pty-backed `tmux -u attach-session`,
 // scrubbing hub secrets from the child environment and pinning TERM.
 func (c *Client) AttachCommand(name string) *exec.Cmd {
-	args := []string{}
+	args := []string{"-u"}
 	if c.socket != "" {
 		args = append(args, "-L", c.socket)
 	}
