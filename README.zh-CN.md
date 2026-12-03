@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **会话与终端**
-  - 支持单会话及批量查看、创建、重命名、拖拽排序/置顶与销毁 `tmux` 会话（支持中文等 Unicode 会话名，最长 64 字符）。
+  - 支持单会话及批量查看、创建、重命名、排序/置顶与销毁 `tmux` 会话（支持中文等 Unicode 会话名，最长 64 字符）。
   - 基于 xterm.js 的完整终端，支持鼠标滚轮翻页、字号调节、全屏、后台输出高亮提示与断线自动重连。
   - 自动应用会话保留策略（`exit-unattached off`、`destroy-unattached off`、`remain-on-exit failed`），断开浏览器或重启服务不会销毁会话。
 - **多主机与代理**
@@ -64,7 +64,7 @@ MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
 
 打包方式、AppArmor 配置及各平台说明请参阅 [docs/desktop.md](docs/desktop.md) 与 [docs/desktop-verification.md](docs/desktop-verification.md)。
 
-> **终端选中与复制提示**：由于 VTC 默认开启 tmux 鼠标模式以支持滚轮滚动，在 macOS 上请按住 **`Option` + 鼠标左键拖拽**（Linux/Windows 上按住 **`Shift` + 拖拽**）进行本地文本选中，再按 **`Cmd/Ctrl+C`** 复制到系统剪贴板。
+> **终端选中与复制提示**：由于 VTC 默认开启 tmux 鼠标模式以支持滚轮滚动，在 macOS 上请按住 **`Option` + 鼠标左键拖拽**（再按 **`Cmd+C`**），在 Linux/Windows 上按住 **`Shift` + 拖拽**（再按 **`Ctrl+C`** 或 **`Ctrl+Shift+C`**）进行本地文本选中与复制。
 
 ## 配置说明
 
@@ -85,17 +85,17 @@ MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `VISUAL_TMUX_CLIENT_CONFIG` | 未设置 | YAML 配置文件路径 |
-| `VISUAL_TMUX_CLIENT_ADDR` | `127.0.0.1:7690` | HTTP 监听地址（`host:port`） |
-| `VISUAL_TMUX_CLIENT_TOKEN` | 启动时随机生成 | 认证用共享 Bearer Token |
-| `VISUAL_TMUX_CLIENT_ORIGIN` | 同源校验 | 允许的 WebSocket 来源（如 `https://tmux.example.com`） |
+| `VISUAL_TMUX_CLIENT_ADDR` | `127.0.0.1:7690` | HTTP 监听地址（`host:port`，桌面模式由应用托管） |
+| `VISUAL_TMUX_CLIENT_TOKEN` | 启动时随机生成 | 认证用共享 Bearer Token（桌面模式由应用托管） |
+| `VISUAL_TMUX_CLIENT_ORIGIN` | 同源校验 | 允许的 WebSocket 来源（如 `https://tmux.example.com`，桌面模式由应用托管） |
 | `VISUAL_TMUX_CLIENT_TMUX_PATH` | 从 `PATH` 查找 | `tmux` 可执行文件路径 |
-| `VISUAL_TMUX_CLIENT_HOSTS_STATE_DIR` | 系统用户配置目录 | 存放 `hosts.db`、`master.key`、`owner.lock` 的状态目录 |
+| `VISUAL_TMUX_CLIENT_HOSTS_STATE_DIR` | `<系统用户配置目录>/visual-tmux-client` | 存放 `hosts.db`、`master.key`、`owner.lock` 的状态目录 |
 | `VISUAL_TMUX_CLIENT_HOSTS_MASTER_KEY_FILE` | `<state_dir>/master.key` | 用于加密主机凭据的 32 字节 AES-256-GCM 主密钥路径 |
 
 ## 运维与安全要点
 
 - **会话保留**：VTC 会在所连 tmux 服务上设置全局 `exit-unattached off`、`destroy-unattached off`、`remain-on-exit failed`（已有会话/窗口级配置优先）。程序异常退出后可在 tmux 中通过 `Ctrl+b :` 运行 `respawn-pane` 重启窗格。
-- **文件访问边界**：本地文件管理器默认沿用当前运行用户的系统权限（始终拒绝 `/proc`、`/sys`、`/dev`）。可通过 `files.enabled: false` 关闭，或配置 `files.roots` 将本地操作限定在指定目录内；远程主机基于 SSH 用户权限通过 SFTP v3 访问。
+- **文件访问边界**：配置 `files.enabled: false` 可同时关闭本地与远程文件管理器；`/proc`、`/sys`、`/dev` 在两种模式下均始终拒绝访问。本地操作默认沿用运行用户的系统权限（可通过 `files.roots` 限定目录），远程主机基于 SSH 用户权限通过 SFTP v3 访问。
 - **安全与数据持久化**：VTC 采用单管理员 Bearer Token 模型，连接终端前兑换 30 秒单次有效的 WebSocket 票据。`hosts.db` 中的远程凭据由 `master.key` 加密保存，**请务必成对备份这两个文件**，容器部署时需持久化挂载 `state_dir`。如需对外网暴露，请务必前置 HTTPS 反向代理、使用强 Token 并配置精确的 `origin`（详见 [SECURITY.md](SECURITY.md)）。
 
 ## 构建与开发

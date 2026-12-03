@@ -226,18 +226,25 @@ func TestEnvironmentScrubbing(t *testing.T) {
 		}
 	}
 
+	t.Setenv("TERM", "dumb")
 	child := ChildEnv()
+	termCount := 0
 	hasTerm := false
 	for _, kv := range child {
-		if kv == "TERM=xterm-256color" {
-			hasTerm = true
+		if strings.HasPrefix(kv, "TERM=") {
+			termCount++
+			if kv == "TERM=xterm-256color" {
+				hasTerm = true
+			} else {
+				t.Errorf("child env retained non-pinned TERM entry %q", kv)
+			}
 		}
 		if strings.HasPrefix(kv, "VISUAL_TMUX_CLIENT_TOKEN=") {
 			t.Errorf("child env has secret token")
 		}
 	}
-	if !hasTerm {
-		t.Errorf("child env missing TERM=xterm-256color")
+	if !hasTerm || termCount != 1 {
+		t.Errorf("expected single TERM=xterm-256color in child env, got count=%d hasTerm=%v", termCount, hasTerm)
 	}
 }
 
@@ -338,9 +345,27 @@ func TestEnsureUTF8Locale(t *testing.T) {
 		t.Errorf("should not override existing UTF-8 LANG, got %v", withLang)
 	}
 
-	withLower := ensureUTF8Locale([]string{"LC_ALL=C.utf8"})
+	withLower := ensureUTF8Locale([]string{"LC_ALL=C.utf8", "LANG=C"})
 	if slices.Contains(withLower, "LC_CTYPE=en_US.UTF-8") {
 		t.Errorf("should not override existing utf8 LC_ALL, got %v", withLower)
+	}
+
+	// POSIX precedence: LC_ALL=C overrides LANG=en_US.UTF-8 and must be replaced.
+	mixedAll := ensureUTF8Locale([]string{"LANG=en_US.UTF-8", "LC_ALL=C", "LC_CTYPE=C"})
+	if slices.Contains(mixedAll, "LC_ALL=C") || slices.Contains(mixedAll, "LC_CTYPE=C") {
+		t.Errorf("expected overriding non-UTF-8 LC_ALL/LC_CTYPE to be removed, got %v", mixedAll)
+	}
+	if !slices.Contains(mixedAll, "LC_CTYPE=en_US.UTF-8") {
+		t.Errorf("expected LC_CTYPE=en_US.UTF-8 fallback when LC_ALL=C, got %v", mixedAll)
+	}
+
+	// POSIX precedence: LC_CTYPE=C overrides LANG=en_US.UTF-8 and must not leave duplicate LC_CTYPE.
+	mixedCtype := ensureUTF8Locale([]string{"LC_CTYPE=C", "LANG=en_US.UTF-8"})
+	if slices.Contains(mixedCtype, "LC_CTYPE=C") {
+		t.Errorf("expected non-UTF-8 LC_CTYPE=C to be removed, got %v", mixedCtype)
+	}
+	if !slices.Contains(mixedCtype, "LC_CTYPE=en_US.UTF-8") {
+		t.Errorf("expected LC_CTYPE=en_US.UTF-8 fallback when LC_CTYPE=C, got %v", mixedCtype)
 	}
 }
 
@@ -367,6 +392,10 @@ func TestChineseSessionNameWithoutLocale(t *testing.T) {
 			name: "C locale",
 			env:  map[string]string{"LANG": "C", "LC_ALL": "C", "LC_CTYPE": "C"},
 		},
+		{
+			name: "mixed LC_ALL=C with UTF-8 LANG",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "LC_ALL": "C", "LC_CTYPE": "C"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for k, v := range tc.env {
@@ -386,12 +415,26 @@ func TestChineseSessionNameWithoutLocale(t *testing.T) {
 			if !c.HasSession(ctx, name) {
 				t.Fatalf("HasSession(%q) returned false", name)
 			}
+			got, err := c.GetSession(ctx, name)
+			if err != nil || got.Name != name {
+				t.Fatalf("GetSession(%q): got %+v err=%v", name, got, err)
+			}
 			sessions, err := c.List(ctx)
 			if err != nil {
 				t.Fatalf("List failed: %v", err)
 			}
 			if len(sessions) != 1 || sessions[0].Name != name {
 				t.Fatalf("List: got %+v, want single session %q", sessions, name)
+			}
+			panes, err := c.ListPanes(ctx)
+			if err != nil {
+				t.Fatalf("ListPanes failed: %v", err)
+			}
+			if len(panes) == 0 || panes[0].Session != name {
+				t.Fatalf("ListPanes: got %+v, want pane for %q", panes, name)
+			}
+			if wd, wdErr := c.PaneWorkingDirectory(ctx, name); wdErr != nil || wd == "" {
+				t.Fatalf("PaneWorkingDirectory(%q): got %q err=%v", name, wd, wdErr)
 			}
 
 			renamed := "重命名会话"
@@ -401,6 +444,17 @@ func TestChineseSessionNameWithoutLocale(t *testing.T) {
 			if !c.HasSession(ctx, renamed) {
 				t.Fatalf("HasSession(%q) after rename returned false", renamed)
 			}
+			proc, err := c.NewProcess(ctx, renamed, 80, 24)
+			if err != nil {
+				t.Fatalf("NewProcess(%q) failed: %v", renamed, err)
+			}
+			if detachErr := proc.Detach(); detachErr != nil {
+				t.Fatalf("Detach(%q) failed: %v", renamed, detachErr)
+			}
+			if _, waitErr := proc.Wait(); waitErr != nil {
+				t.Fatalf("Wait(%q) failed: %v", renamed, waitErr)
+			}
+
 			if err := c.Kill(ctx, renamed); err != nil {
 				t.Fatalf("Kill(%q) failed: %v", renamed, err)
 			}

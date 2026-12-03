@@ -64,7 +64,11 @@ static int vtcBlockedCount(void *window) {
 */
 import "C"
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
 
 func installNavigationGuard(window unsafe.Pointer, origin string) bool {
 	cOrigin := C.CString(origin)
@@ -73,3 +77,5 @@ func installNavigationGuard(window unsafe.Pointer, origin string) bool {
 }
 
 func blockedNavigationCount(window unsafe.Pointer) int { return int(C.vtcBlockedCount(window)) }
+
+func attachEditMenu(*application.Menu, *application.WebviewWindow) {}

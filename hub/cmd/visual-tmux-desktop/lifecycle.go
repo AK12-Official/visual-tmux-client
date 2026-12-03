@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
 	"syscall"
 	"time"
 
@@ -116,11 +115,9 @@ func (s *desktopWindow) attachMenu(window *application.WebviewWindow) {
 	appMenu.Add("Quit / 退出").SetAccelerator("CmdOrCtrl+Q").OnClick(func(*application.Context) {
 		s.lifecycle.RequestQuit()
 	})
-	// Cocoa's Edit roles supply Cmd+C/Cmd+V to the WebView. Linux gets no
-	// Ctrl+C menu accelerator, so terminal interrupts keep reaching xterm.
-	if runtime.GOOS == "darwin" {
-		menu.AddRole(application.EditMenu)
-	}
+	// Cocoa's Edit roles intercept Cmd+C/Cmd+A before DOM keydown reaches xterm.
+	// Linux gets no Ctrl+C menu accelerator, so terminal interrupts keep reaching xterm.
+	attachEditMenu(menu, window)
 	s.native.Menu.Set(menu)
 }
 

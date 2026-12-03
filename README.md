@@ -64,7 +64,7 @@ MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
 
 See [docs/desktop.md](docs/desktop.md) and [docs/desktop-verification.md](docs/desktop-verification.md) for packaging, AppArmor, and platform notes.
 
-> **Terminal text selection tip**: Because VTC enables `mouse on` in tmux for wheel scrolling, hold **`Option` + drag** on macOS (or **`Shift` + drag** on Linux/Windows) to select text locally, then press **`Cmd/Ctrl+C`** to copy.
+> **Terminal text selection tip**: Because VTC enables `mouse on` in tmux for wheel scrolling, hold **`Option` + drag** on macOS (then press **`Cmd+C`**) or **`Shift` + drag** on Linux/Windows (then press **`Ctrl+C`** / **`Ctrl+Shift+C`**) to select and copy text locally.
 
 ## Configuration
 
@@ -85,17 +85,17 @@ See [configs/visual-tmux-client.example.yaml](configs/visual-tmux-client.example
 | Variable | Default | Description |
 | --- | --- | --- |
 | `VISUAL_TMUX_CLIENT_CONFIG` | Unset | Path to YAML configuration file |
-| `VISUAL_TMUX_CLIENT_ADDR` | `127.0.0.1:7690` | Listen address (`host:port`) |
-| `VISUAL_TMUX_CLIENT_TOKEN` | Random at startup | Shared Bearer token for authentication |
-| `VISUAL_TMUX_CLIENT_ORIGIN` | Same-host | Allowed WebSocket origin (e.g. `https://tmux.example.com`) |
+| `VISUAL_TMUX_CLIENT_ADDR` | `127.0.0.1:7690` | Listen address (`host:port`; managed in desktop mode) |
+| `VISUAL_TMUX_CLIENT_TOKEN` | Random at startup | Shared Bearer token for authentication (managed in desktop mode) |
+| `VISUAL_TMUX_CLIENT_ORIGIN` | Same-host | Allowed WebSocket origin (e.g. `https://tmux.example.com`; managed in desktop mode) |
 | `VISUAL_TMUX_CLIENT_TMUX_PATH` | From `PATH` | Path to `tmux` binary |
-| `VISUAL_TMUX_CLIENT_HOSTS_STATE_DIR` | OS user config dir | Directory storing `hosts.db`, `master.key`, and `owner.lock` |
+| `VISUAL_TMUX_CLIENT_HOSTS_STATE_DIR` | `<OS user config dir>/visual-tmux-client` | Directory storing `hosts.db`, `master.key`, and `owner.lock` |
 | `VISUAL_TMUX_CLIENT_HOSTS_MASTER_KEY_FILE` | `<state_dir>/master.key` | 32-byte AES-256-GCM master key for stored host credentials |
 
 ## Key Operational Notes
 
 - **Session preservation**: VTC sets `exit-unattached off`, `destroy-unattached off`, and `remain-on-exit failed` globally on the target tmux server (existing session/window overrides still win). After a failed command, run `respawn-pane` in tmux (`Ctrl+b :`) to restart the pane.
-- **File access**: Local file operations default to the hub OS user's permissions (`/proc`, `/sys`, `/dev` are always blocked). Set `files.enabled: false` to disable the file manager, or set `files.roots` to confine local access to specific directories. Remote hosts use SFTP v3 under the SSH user's permissions.
+- **File access**: Set `files.enabled: false` to disable the file manager for both local and remote hosts; `/proc`, `/sys`, and `/dev` are always blocked in both modes. Local operations default to the hub OS user's permissions (or set `files.roots` to confine local access to specific directories), and remote hosts use SFTP v3 under the SSH user's permissions.
 - **Security & state**: VTC uses a single-admin Bearer token model with 30-second single-use WebSocket tickets. Stored SSH credentials in `hosts.db` are encrypted with `master.key` — **back up both files together** and mount `state_dir` persistently in Docker/Kubernetes. Put VTC behind HTTPS with a strong token and explicit `origin` before exposing it beyond loopback (see [SECURITY.md](SECURITY.md)).
 
 ## Build & Development

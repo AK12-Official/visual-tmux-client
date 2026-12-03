@@ -115,6 +115,41 @@ export function insertIntoTerminal(name: string, text: string, hostId = 'local')
   return false
 }
 
+declare global {
+  interface Window {
+    __vtcCopyTerminalSelection?: () => boolean
+    __vtcSelectAllTerminal?: () => boolean
+  }
+}
+
+function isMacPlatform(): boolean {
+  return typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '')
+}
+
+function focusedLiveSession(): TerminalSession | undefined {
+  if (typeof document === 'undefined') return undefined
+  const activeEl = document.activeElement
+  if (!activeEl) return undefined
+  for (const s of liveSessions) {
+    if (s.containsElement(activeEl)) return s
+  }
+  return undefined
+}
+
+function installDesktopSelectionBridge(): void {
+  if (typeof window === 'undefined') return
+  window.__vtcCopyTerminalSelection = (): boolean => {
+    const s = focusedLiveSession()
+    return s ? s.copySelection() : false
+  }
+  window.__vtcSelectAllTerminal = (): boolean => {
+    const s = focusedLiveSession()
+    if (!s) return false
+    s.selectAll()
+    return true
+  }
+}
+
 export class TerminalSession {
   private static readonly encoder = new TextEncoder()
   private static readonly MAX_BACKGROUND_BUFFER_BYTES = 256 * 1024
@@ -191,37 +226,26 @@ export class TerminalSession {
       this.sendRawBinary(data)
     })
 
-    // Copy: Ctrl/Cmd+C with a selection copies to the clipboard; without a
-    // selection, let xterm send 0x03 (SIGINT) as normal.
+    // Copy: Cmd+C on macOS, Ctrl+C / Ctrl+Shift+C on non-macOS, when there is
+    // an active selection. Without a selection (and always for Ctrl+C on macOS),
+    // let xterm send 0x03 (SIGINT) as normal.
     this.term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true
-      const isCopy = !e.altKey && !e.shiftKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c'
+      if (e.key.toLowerCase() !== 'c' || e.altKey) return true
+      const isCopy = isMacPlatform()
+        ? e.metaKey && !e.ctrlKey && !e.shiftKey
+        : e.ctrlKey && !e.metaKey
       if (!isCopy) return true
       const selection = this.term.getSelection()
       if (!selection) return true
-      // navigator.clipboard exists only in a secure context. Served over plain
-      // HTTP to anything but localhost — the documented LAN deployment — it is
-      // undefined, and calling .writeText on it throws a TypeError out of
-      // xterm's keydown dispatch: an uncaught error that trips main.ts's global
-      // banner and aborts the rest of xterm's key handling. Swallow the key in
-      // that case too, because falling through would send 0x03 (SIGINT) to the
-      // shell, which is emphatically not what a copy gesture asked for.
-      const clipboard =
-        typeof navigator !== 'undefined' ? (navigator.clipboard as Clipboard | undefined) : undefined
-      if (!clipboard && !isDesktop()) {
-        this.hooks.onNotice(
-          t('terminal.copyInsecureContextNotice'),
-          'warning',
-        )
-        return false
+      if (e.shiftKey && typeof e.preventDefault === 'function') {
+        e.preventDefault()
       }
-      copyText(selection).catch(() => {
-        // A blocked clipboard is a degraded-but-recoverable state, not a
-        // failure of the terminal itself: warn rather than error.
-        this.hooks.onNotice(t('terminal.copyBlockedNotice'), 'warning')
-      })
+      this.copySelection()
       return false
     })
+
+    installDesktopSelectionBridge()
 
     // Container resize -> debounced fit -> term.onResize reports the new size.
     this.observer = new ResizeObserver(() => {
@@ -581,6 +605,41 @@ export class TerminalSession {
     ) {
       this.ws.send(JSON.stringify({ type: 'resize', cols, rows }))
     }
+  }
+
+  containsElement(el: Element): boolean {
+    return typeof this.container.contains === 'function' && this.container.contains(el)
+  }
+
+  selectAll(): void {
+    this.term.selectAll()
+  }
+
+  copySelection(): boolean {
+    const selection = this.term.getSelection()
+    if (!selection) return false
+    // navigator.clipboard exists only in a secure context. Served over plain
+    // HTTP to anything but localhost — the documented LAN deployment — it is
+    // undefined, and calling .writeText on it throws a TypeError out of
+    // xterm's keydown dispatch: an uncaught error that trips main.ts's global
+    // banner and aborts the rest of xterm's key handling. Swallow the key in
+    // that case too, because falling through would send 0x03 (SIGINT) to the
+    // shell, which is emphatically not what a copy gesture asked for.
+    const clipboard =
+      typeof navigator !== 'undefined' ? (navigator.clipboard as Clipboard | undefined) : undefined
+    if (!clipboard && !isDesktop()) {
+      this.hooks.onNotice(
+        t('terminal.copyInsecureContextNotice'),
+        'warning',
+      )
+      return true
+    }
+    copyText(selection).catch(() => {
+      // A blocked clipboard is a degraded-but-recoverable state, not a
+      // failure of the terminal itself: warn rather than error.
+      this.hooks.onNotice(t('terminal.copyBlockedNotice'), 'warning')
+    })
+    return true
   }
 
   dispose(): void {

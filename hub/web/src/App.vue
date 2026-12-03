@@ -765,6 +765,9 @@ function formatSessionError(msg: string, action: 'create' | 'rename' | 'kill'): 
   if (msg.includes('name_in_use')) {
     return t('sessions.nameInUse')
   }
+  if (msg.includes('invalid session name')) {
+    return t('sessions.invalidName')
+  }
   if (msg.includes('session_not_found')) {
     return t('sessions.sessionNotFound')
   }
