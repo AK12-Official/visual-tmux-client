@@ -62,8 +62,7 @@ func (c *Client) Exec(ctx context.Context, args ...string) (stdout, stderr strin
 	if c.err != nil {
 		return "", "", 0, c.err
 	}
-	full := make([]string, 0, len(args)+3)
-	full = append(full, "-u")
+	full := []string{"-u"}
 	if c.socket != "" {
 		full = append(full, "-L", c.socket)
 	}
