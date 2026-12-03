@@ -230,7 +230,8 @@ function startRename(name: string): void {
 
 function validateSessionName(name: string, oldName: string): string | null {
   if (!name) return t('sessions.nameEmpty')
-  if (name.length > 64) return t('sessions.nameTooLong')
+  if ([...name].length > 64) return t('sessions.nameTooLong')
+  if (/[\u0000-\u001F\u007F-\u009F]/.test(name)) return t('sessions.nameControlChars')
   if (/[:./\\：．;；]/.test(name)) return t('sessions.nameReservedChars')
   if (props.sessions.some((s) => s.name === name && s.name !== oldName)) return t('sessions.nameInUse')
   return null

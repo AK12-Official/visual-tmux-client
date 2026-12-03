@@ -63,7 +63,7 @@ func (b *RemoteSessionBackend) exec(
 	sshSession.Stdout = &outBuf
 	sshSession.Stderr = &errBuf
 
-	fullArgs := append([]string{b.tmuxPath}, args...)
+	fullArgs := append([]string{b.tmuxPath, "-u"}, args...)
 	cmdText := EncodePOSIXCommand(fullArgs...)
 
 	startErr := sshSession.Start(cmdText)
@@ -248,7 +248,7 @@ func (b *RemoteSessionBackend) PaneWorkingDirectory(ctx context.Context, name st
 		}
 		return "", fmt.Errorf("tmux pane working directory: %s", strings.TrimSpace(stderr))
 	}
-	path := strings.TrimSpace(stdout)
+	path := strings.TrimSuffix(stdout, "\n")
 	if path == "" {
 		return "", session.ErrNotFound
 	}

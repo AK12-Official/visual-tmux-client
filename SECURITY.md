@@ -32,7 +32,7 @@ The token is stored in the browser's local storage. Avoid using the UI on shared
 ### Server Trust and Host Key Pinning
 
 - **Trust on First Use (TOFU) with Admin Confirmation**: Before credentials are exchanged with a new remote host, the Hub probes the remote endpoint and presents its cryptographic host key fingerprint (SHA-256) and key type (e.g. `ssh-ed25519`) to the administrator for explicit approval.
-- **Cryptographic Challenges**: Enrollment uses short-lived (30s), endpoint-bound challenge tokens. Credentials are never sent to an unverified endpoint.
+- **Cryptographic Challenges**: Enrollment uses short-lived (5m), endpoint-bound challenge tokens. Credentials are never sent to an unverified endpoint.
 - **Pinned Host Keys**: Once confirmed, host keys are pinned in the local database. If a remote host's key changes (e.g., due to machine replacement or man-in-the-middle tampering), connection attempts are refused immediately until explicitly verified and updated by the administrator.
 
 ### Credential Encryption at Rest
@@ -52,7 +52,7 @@ When running in containerized environments (such as Docker or Kubernetes):
 
 1. **Backup**:
    - To back up the host registry, copy both `hosts.db` and `master.key` from `state_dir`.
-   - SQLite uses write-ahead logging (WAL); ensure `hosts.db-wal` and `hosts.db-shm` (if present) are captured, or perform backups when the service is stopped.
+   - Perform backups when the service is stopped, or ensure any companion SQLite journal/WAL files (`hosts.db-journal`, `hosts.db-wal`, `hosts.db-shm`, if present) are captured alongside `hosts.db`.
 2. **Recovery**:
    - Restore `hosts.db` and `master.key` together to `state_dir` with `0600` permissions on `master.key`.
    - If the master key is missing or corrupted, the service refuses to start and will **never** overwrite or wipe existing host records without valid authorization.

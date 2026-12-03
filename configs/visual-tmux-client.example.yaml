@@ -88,11 +88,14 @@ files:
   #   - "/srv/projects"
   #   - "/var/log"
 
-  # Largest single file the API will read, write, or download, in bytes.
+  # Largest single file the local file manager will read, write, or download,
+  # and the HTTP write body cap, in bytes. Remote SFTP reads/writes are capped
+  # separately at 10 MiB.
   max_file_size: 104857600 # 100 MiB
 
-  # Largest number of entries one directory listing returns, after which the
-  # result is reported as truncated. Hard cap: 10000.
+  # Largest number of entries one local directory listing returns, after which
+  # the result is reported as truncated. Hard cap: 10000. Remote SFTP listings
+  # use 1000 entries.
   max_dir_entries: 1000
 
 hosts:
