@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -643,5 +644,113 @@ func TestPayloadSizeLimits(t *testing.T) {
 	router.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 on oversized ticket body, got %d", rec3.Code)
+	}
+}
+
+func TestUnicodeSessionEndpoints(t *testing.T) {
+	const (
+		origName    = "中文会话"
+		renamedName = "重命名会话"
+	)
+	svc := &mockSessionService{
+		paneDir: "/srv/项目",
+	}
+	svc.createFn = func(name string) (*session.Session, error) {
+		svc.sessions = append(svc.sessions, session.Session{Name: name, Windows: 1})
+		return &session.Session{Name: name, Windows: 1}, nil
+	}
+	svc.renameFn = func(oldName, newName string) error {
+		for i := range svc.sessions {
+			if svc.sessions[i].Name == oldName {
+				svc.sessions[i].Name = newName
+				return nil
+			}
+		}
+		return session.ErrNotFound
+	}
+	svc.killFn = func(name string) error {
+		for i := range svc.sessions {
+			if svc.sessions[i].Name == name {
+				svc.sessions = append(svc.sessions[:i], svc.sessions[i+1:]...)
+				return nil
+			}
+		}
+		return session.ErrNotFound
+	}
+
+	var issuedSession string
+	tickets := &mockTicketIssuer{
+		issueFn: func(sess string) (string, time.Time, error) {
+			issuedSession = sess
+			return "unicode-ticket", time.Now().Add(time.Minute), nil
+		},
+	}
+	router := NewRouter(testRouterConfig("tok", nil), svc, nil, tickets, nil)
+
+	createBody, err := json.Marshal(map[string]string{"name": origName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/hosts/local/sessions", bytes.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create unicode session: expected 201, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	renameBody, err := json.Marshal(map[string]string{"name": renamedName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameReq := httptest.NewRequest(
+		http.MethodPatch,
+		"/api/hosts/local/sessions/"+url.PathEscape(origName),
+		bytes.NewReader(renameBody),
+	)
+	renameReq.Header.Set("Authorization", "Bearer tok")
+	renameRec := httptest.NewRecorder()
+	router.ServeHTTP(renameRec, renameReq)
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("rename unicode session: expected 200, got %d (%s)", renameRec.Code, renameRec.Body.String())
+	}
+
+	wdReq := httptest.NewRequest(
+		http.MethodGet,
+		"/api/hosts/local/sessions/"+url.PathEscape(renamedName)+"/working-directory",
+		nil,
+	)
+	wdReq.Header.Set("Authorization", "Bearer tok")
+	wdRec := httptest.NewRecorder()
+	router.ServeHTTP(wdRec, wdReq)
+	if wdRec.Code != http.StatusOK {
+		t.Fatalf("working-directory unicode session: expected 200, got %d (%s)", wdRec.Code, wdRec.Body.String())
+	}
+
+	ticketBody, err := json.Marshal(map[string]string{"hostId": "local", "session": renamedName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tktReq := httptest.NewRequest(http.MethodPost, "/api/ws-ticket", bytes.NewReader(ticketBody))
+	tktReq.Header.Set("Authorization", "Bearer tok")
+	tktRec := httptest.NewRecorder()
+	router.ServeHTTP(tktRec, tktReq)
+	if tktRec.Code != http.StatusOK {
+		t.Fatalf("ws-ticket unicode session: expected 200, got %d (%s)", tktRec.Code, tktRec.Body.String())
+	}
+	if issuedSession != renamedName {
+		t.Fatalf("expected ticket issued for %q, got %q", renamedName, issuedSession)
+	}
+
+	killReq := httptest.NewRequest(
+		http.MethodDelete,
+		"/api/hosts/local/sessions/"+url.PathEscape(renamedName),
+		nil,
+	)
+	killReq.Header.Set("Authorization", "Bearer tok")
+	killRec := httptest.NewRecorder()
+	router.ServeHTTP(killRec, killReq)
+	if killRec.Code != http.StatusNoContent {
+		t.Fatalf("kill unicode session: expected 204, got %d (%s)", killRec.Code, killRec.Body.String())
 	}
 }

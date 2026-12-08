@@ -8,25 +8,25 @@
 
 ## 1. Using Visual Tmux Client
 
-This application is a browser-based tmux client: the session list is on the left, and a real terminal is on the right. When you attach, you are connected to a genuine tmux session: **all tmux keybindings work as normal**, and pane splits and the status bar are drawn by tmux itself.
+This application is a visual tmux client available as a web interface and desktop app: the session list is on the left, and a real terminal is on the right. When you attach, you are connected to a genuine tmux session: **all tmux keybindings work as normal**, and pane splits and the status bar are drawn by tmux itself.
 
 ### Connecting
 
-After starting the server, the terminal displays an access token and address (e.g., `http://127.0.0.1:7690`). Open this address in your browser and enter the token to connect. The token is saved in your browser's local storage; refreshing the page does not require re-entering it.
+When running the headless web server (`visual-tmux-client`), the terminal displays an access token and address (e.g., `http://127.0.0.1:7690`). Open this address in your browser and enter the token to connect; the token is saved in your browser's local storage so refreshing the page does not require re-entering it. In desktop mode (`visual-tmux-desktop`), the native window connects and signs in automatically.
 
 ### Session Management (Left Sidebar)
 
 | Action | How-To |
 |--------|--------|
 | New session | Click `+ New session` to create immediately with a default name (`session-date-time`) |
-| Rename | Click ✎ on the card; supports non-ASCII characters such as Chinese (up to 64 characters), cannot contain `:`, `.`, `/`, `\`, `;`, full-width `：`/`．`/`；`, or leading/trailing whitespace |
+| Rename | Click ✎ on the card; supports non-ASCII characters such as Chinese (up to 64 characters), cannot contain `:`, `.`, `/`, `\`, `;`, full-width `：`/`．`/`；`, control characters, or leading/trailing whitespace |
 | Kill session | Click ✕ on the card (with confirmation) |
 | Batch management | Click `Select` to enter multi-select mode and kill multiple sessions at once |
-| Sorting | Toggle `Default / Manual`; in manual mode, drag to reorder and click ★ to pin to top (saved locally in browser) |
+| Sorting | Toggle `Default / Manual`; in manual mode, drag or use `↑`/`↓` arrows to reorder and click `☆`/`★` to pin (saved locally in browser) |
 
 ### Terminal Panel (Right)
 
-Click any session on the left to attach. From left to right on the top bar: activity indicator dot, session name, connection status; on the right: `A−` / font size / `A+` font controls, `Files` to open the file manager, `⛶` for fullscreen, and `✕` to close the panel.
+Click any session on the left to attach. From left to right on the top bar: activity indicator dot, host badge, session name, connection status; on the right: `A−` / font size / `A+` font controls, `⛶` for fullscreen, `Files` to open the file manager (when enabled), and `✕` to close the panel.
 
 ### File Manager
 
@@ -255,8 +255,8 @@ With mouse mode enabled:
 - **Left click window name in status line** → Switch window
 - **Drag pane border with left button** → Resize panes
 - **Drag inside pane with left button** → Select text (releasing copies to tmux buffer)
-- **Hold Shift while dragging** → Select text in browser (use with `Ctrl+C` / `Cmd+C` to copy to system clipboard)
-- **Right click pane** → Open context menu
+- **Hold Option (⌥) on macOS or Shift on Linux/Windows while dragging** → Select text locally in the terminal (use with `Cmd+C` on macOS or `Ctrl+C` / `Ctrl+Shift+C` on Linux/Windows to copy to the system clipboard)
+- **Right click pane** → Forward right-click to tmux (opens tmux's context menu) alongside the browser context menu
 
 ---
 

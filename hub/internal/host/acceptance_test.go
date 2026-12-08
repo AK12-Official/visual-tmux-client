@@ -368,6 +368,86 @@ func TestTwoRemoteHostsAndLocalAcceptanceFlow(t *testing.T) {
 	}
 }
 
+func TestRemoteChineseSessionWithoutLocale(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not available")
+	}
+	t.Setenv("LANG", "C")
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LC_CTYPE", "C")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	srv := testutil.NewDisposableSSHServer(t, testutil.DisposableSSHConfig{
+		User:           "zhuser",
+		Password:       "zhpass",
+		TmuxSocketName: "acc-zh",
+	})
+
+	stateDir := t.TempDir()
+	registry, err := host.NewRegistry(ctx, stateDir, filepath.Join(stateDir, "master.key"))
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	defer registry.Close() //nolint:errcheck // test cleanup
+
+	_, err = registry.Save(ctx, host.HostInput{
+		ID:             "remote-zh",
+		Name:           "Remote UTF-8 Host",
+		Address:        srv.Addr,
+		Port:           uint16(srv.Port),
+		Username:       srv.User,
+		CredentialType: "password",
+		Credentials:    host.Credentials{Password: srv.Password},
+		HostKey:        srv.HostPubKey.Marshal(),
+	}, 0)
+	if err != nil {
+		t.Fatalf("register remote-zh: %v", err)
+	}
+
+	connMgr := host.NewConnectionManager(host.DefaultConnectionConfig(), registry)
+	defer connMgr.Close() //nolint:errcheck // test cleanup
+
+	lease, err := connMgr.Lease(ctx, "remote-zh")
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	sessSvc := host.NewRemoteSessionService(lease, srv.RootDir, "")
+
+	const name = "中文会话"
+	created, err := sessSvc.CreateSession(ctx, name)
+	if err != nil {
+		t.Fatalf("CreateSession(%q): %v", name, err)
+	}
+	if created.Name != name {
+		t.Fatalf("CreateSession(%q): got %q", name, created.Name)
+	}
+	got, err := sessSvc.GetSession(ctx, name)
+	if err != nil || got.Name != name {
+		t.Fatalf("GetSession(%q): got %+v err=%v", name, got, err)
+	}
+	wd, err := sessSvc.PaneWorkingDirectory(ctx, name)
+	if err != nil || wd == "" {
+		t.Fatalf("PaneWorkingDirectory(%q): got %q err=%v", name, wd, err)
+	}
+
+	const renamed = "重命名会话"
+	if err := sessSvc.RenameSession(ctx, name, renamed); err != nil {
+		t.Fatalf("RenameSession(%q, %q): %v", name, renamed, err)
+	}
+	proc, err := host.NewRemoteProcessFactory(lease, "").NewProcess(ctx, renamed, 80, 24)
+	if err != nil {
+		t.Fatalf("NewProcess(%q): %v", renamed, err)
+	}
+	_ = proc.Detach() //nolint:errcheck // test cleanup
+	_ = proc.Close()  //nolint:errcheck // test cleanup
+
+	if err := sessSvc.KillSession(ctx, renamed); err != nil {
+		t.Fatalf("KillSession(%q): %v", renamed, err)
+	}
+}
+
 func contains(slice []string, val string) bool {
 	for _, item := range slice {
 		if item == val {

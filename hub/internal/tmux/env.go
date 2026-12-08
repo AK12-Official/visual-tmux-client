@@ -30,25 +30,42 @@ func FilterEnv(env []string, drop ...string) []string {
 	return out
 }
 
+// CommandEnv returns the process environment with hub secrets and tmux nesting
+// variables removed, plus a UTF-8 locale fallback when none is configured.
+func CommandEnv() []string {
+	return ensureUTF8Locale(ScrubbedEnv())
+}
+
 // ChildEnv returns an environment for attached session processes with hub secrets removed,
 // TERM pinned to xterm-256color, and a UTF-8 locale fallback when none is configured.
 func ChildEnv() []string {
-	return ensureUTF8Locale(append(ScrubbedEnv(), "TERM=xterm-256color"))
+	return append(FilterEnv(CommandEnv(), "TERM"), "TERM=xterm-256color")
+}
+
+func firstEnvValue(env []string, target string) (string, bool) {
+	for _, kv := range env {
+		key, val, ok := strings.Cut(kv, "=")
+		if ok && key == target {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func isUTF8Locale(val string) bool {
+	lower := strings.ToLower(val)
+	return strings.Contains(lower, "utf-8") || strings.Contains(lower, "utf8")
 }
 
 func ensureUTF8Locale(env []string) []string {
-	for _, kv := range env {
-		key, val, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "LC_ALL", "LC_CTYPE", "LANG":
-			lower := strings.ToLower(val)
-			if strings.Contains(lower, "utf-8") || strings.Contains(lower, "utf8") {
+	// POSIX setlocale(LC_CTYPE, "") precedence: non-empty LC_ALL > LC_CTYPE > LANG.
+	for _, name := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if val, ok := firstEnvValue(env, name); ok && val != "" {
+			if isUTF8Locale(val) {
 				return env
 			}
+			break
 		}
 	}
-	return append(env, "LC_CTYPE=en_US.UTF-8")
+	return append(FilterEnv(env, "LC_ALL", "LC_CTYPE"), "LC_CTYPE=en_US.UTF-8")
 }

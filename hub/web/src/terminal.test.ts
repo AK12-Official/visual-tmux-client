@@ -131,6 +131,7 @@ test('TerminalSession initializes from configuration and setFontSize triggers re
     // Check configuration consumption
     assert.equal(termAny.options.scrollback, 2500)
     assert.equal(termAny.options.fontSize, 16)
+    assert.equal(termAny.options.macOptionClickForcesSelection, true)
 
     // Verify setFontSize updates terminal option and calls fit.fit()
     const fitCallsBefore = fitAny.fitCount
@@ -641,33 +642,67 @@ test('I18N-R4-03: terminal exit control message passes exit_code and clipboard n
     assert.equal(endedDetails.length, 2)
     assert.equal(endedDetails[1], undefined)
 
-    // 3. Clipboard copy notice localization in English and Chinese
-    // Mock navigator without clipboard
+    // 3. Clipboard copy notice localization in English and Chinese via real keyHandler
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
-      value: {},
+      value: { platform: 'Linux x86_64' },
     })
-
-    // Mock terminal selection
     ;(session as any).term.getSelection = () => 'selected-text'
 
-    // Get key handler attached to term
-    let keyHandler: ((e: KeyboardEvent) => boolean) | null = null
-    ;(session as any).term.attachCustomKeyEventHandler = (fn: (e: KeyboardEvent) => boolean) => {
-      keyHandler = fn
-    }
-    // Re-trigger key event handler attachment if needed, or invoke the one stored during init
-    // TerminalSession attaches handler during constructor:
-    // Let's test calling the copy branch
+    const keyHandler = (session as any).term.customKeyHandler as (e: KeyboardEvent) => boolean
+    assert.equal(typeof keyHandler, 'function')
+
     resetLocaleForTest('en')
     notices.length = 0
-    hooks.onNotice(t('terminal.copyInsecureContextNotice'), 'warning')
+    assert.equal(
+      keyHandler({ type: 'keydown', key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false } as KeyboardEvent),
+      false,
+    )
     assert.equal(notices[0].msg, 'Copy failed: the browser exposes no clipboard outside a secure context (HTTPS or localhost).')
 
     resetLocaleForTest('zh-CN')
     notices.length = 0
-    hooks.onNotice(t('terminal.copyInsecureContextNotice'), 'warning')
+    assert.equal(
+      keyHandler({ type: 'keydown', key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false } as KeyboardEvent),
+      false,
+    )
     assert.equal(notices[0].msg, '复制失败：浏览器在非安全上下文（HTTPS 或 localhost 以外）未暴露剪贴板。')
+
+    // On macOS: Ctrl+C always passes through (SIGINT) even with selection; Cmd+C copies.
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'MacIntel', clipboard: { writeText: async () => {} } },
+    })
+    assert.equal(
+      keyHandler({ type: 'keydown', key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false } as KeyboardEvent),
+      true,
+    )
+    assert.equal(
+      keyHandler({ type: 'keydown', key: 'c', ctrlKey: false, metaKey: true, shiftKey: false, altKey: false } as KeyboardEvent),
+      false,
+    )
+
+    // On non-macOS: Ctrl+Shift+C with selection copies and calls preventDefault.
+    let prevented = false
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'Linux x86_64', clipboard: { writeText: async () => {} } },
+    })
+    assert.equal(
+      keyHandler({
+        type: 'keydown',
+        key: 'C',
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: true,
+        altKey: false,
+        preventDefault: () => {
+          prevented = true
+        },
+      } as unknown as KeyboardEvent),
+      false,
+    )
+    assert.equal(prevented, true)
   } finally {
     session.dispose()
     globalThis.ResizeObserver = originalResizeObserver
@@ -792,6 +827,110 @@ test('TerminalSession buffers background frames, preserves activity, and flushes
     globalThis.WebSocket = originalWebSocket
     globalThis.location = originalLocation
     globalThis.fetch = originalFetch
+    resetConfigForTest()
+  }
+})
+
+test('desktop selection bridge copies and selects all only when terminal container is focused', async () => {
+  setConfig(nonDefaultConfig)
+  const originalResizeObserver = globalThis.ResizeObserver
+  const originalWebSocket = globalThis.WebSocket
+  const originalLocation = globalThis.location
+  const originalFetch = globalThis.fetch
+  const originalWindow = globalThis.window
+  const originalDocument = globalThis.document
+  const originalNavigator = globalThis.navigator
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  } as any
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    close() {}
+    send() {}
+  } as any
+  globalThis.location = { protocol: 'http:', host: '127.0.0.1:7690' } as any
+  globalThis.fetch = (async () => ({
+    ok: true,
+    json: async () => ({ ticket: 't1' }),
+  })) as any
+
+  const fakeTextarea = {} as Element
+  const fakeOtherInput = {} as Element
+  let activeEl: Element | null = fakeTextarea
+  const copiedTexts: string[] = []
+
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  } as any
+  globalThis.document = {
+    get activeElement() {
+      return activeEl
+    },
+  } as any
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      platform: 'MacIntel',
+      clipboard: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text)
+        },
+      },
+    },
+  })
+
+  const mockContainer = {
+    clientWidth: 640,
+    clientHeight: 480,
+    contains: (el: Element) => el === fakeTextarea,
+  } as unknown as HTMLElement
+
+  const session = new TerminalSession(mockContainer, 's1', {
+    onState: () => {},
+    onNotice: () => {},
+  })
+
+  try {
+    const termAny = (session as any).term
+    let currentSel = '中文终端输出'
+    termAny.getSelection = () => currentSel
+
+    // Terminal focused with selection: copy returns true and copies text
+    assert.equal(globalThis.window.__vtcCopyTerminalSelection?.(), true)
+    assert.deepEqual(copiedTexts, ['中文终端输出'])
+
+    // Terminal focused with empty selection: copy returns false
+    currentSel = ''
+    assert.equal(globalThis.window.__vtcCopyTerminalSelection?.(), false)
+
+    // Terminal focused: selectAll returns true and invokes term.selectAll()
+    termAny.selectAllCalled = false
+    assert.equal(globalThis.window.__vtcSelectAllTerminal?.(), true)
+    assert.equal(termAny.selectAllCalled, true)
+
+    // Non-terminal input focused: both return false so native responder handles them
+    activeEl = fakeOtherInput
+    currentSel = 'stale-terminal-selection'
+    termAny.selectAllCalled = false
+    assert.equal(globalThis.window.__vtcCopyTerminalSelection?.(), false)
+    assert.equal(globalThis.window.__vtcSelectAllTerminal?.(), false)
+    assert.equal(termAny.selectAllCalled, false)
+  } finally {
+    session.dispose()
+    globalThis.ResizeObserver = originalResizeObserver
+    globalThis.WebSocket = originalWebSocket
+    globalThis.location = originalLocation
+    globalThis.fetch = originalFetch
+    globalThis.window = originalWindow
+    globalThis.document = originalDocument
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: originalNavigator,
+    })
     resetConfigForTest()
   }
 })

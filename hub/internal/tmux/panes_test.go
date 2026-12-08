@@ -55,7 +55,7 @@ func TestPaneWorkingDirectoryTargetsTheExactSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"display-message", "-p", "-t", "=work:", "#{pane_current_path}"}
+	want := []string{"-u", "display-message", "-p", "-t", "=work:", "#{pane_current_path}"}
 	got := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 	if !slices.Equal(got, want) {
 		t.Errorf("expected the arguments %v, got %v", want, got)

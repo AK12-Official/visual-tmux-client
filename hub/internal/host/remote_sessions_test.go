@@ -377,6 +377,18 @@ func TestRemoteSessionOperationsAndIsolation(t *testing.T) {
 	if workDir != "/home/userA" {
 		t.Fatalf("expected /home/userA, got %q", workDir)
 	}
+
+	stateA.mu.Lock()
+	cmds := append([]string(nil), stateA.executedCmds...)
+	stateA.mu.Unlock()
+	if len(cmds) == 0 {
+		t.Fatal("expected executed commands on host A")
+	}
+	for _, cmd := range cmds {
+		if !strings.HasPrefix(cmd, "'tmux' '-u' ") {
+			t.Errorf("expected remote tmux command to pass -u for UTF-8 safety, got %q", cmd)
+		}
+	}
 }
 
 func TestMutationOutcomeClassificationAndNoReplay(t *testing.T) {

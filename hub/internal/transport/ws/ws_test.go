@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -756,5 +757,70 @@ func TestWSDeletedHostUsesNewEpoch(t *testing.T) {
 	<-returned
 	if mgr.ActiveCount() != 0 {
 		t.Fatalf("expected attachment to be rejected with active count 0, got %d", mgr.ActiveCount())
+	}
+}
+
+type recordingFactory struct {
+	mu      sync.Mutex
+	created []string
+}
+
+func (f *recordingFactory) NewProcess(ctx context.Context, session string, cols, rows int) (terminal.Process, error) {
+	f.mu.Lock()
+	f.created = append(f.created, session)
+	f.mu.Unlock()
+	return newMockProcess(), nil
+}
+
+func (f *recordingFactory) snapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.created...)
+}
+
+func TestWSUnicodeSessionAttachment(t *testing.T) {
+	const sessName = "中文会话"
+	store := auth.NewTicketStore(30*time.Second, time.Now)
+	factory := &recordingFactory{}
+	resolver := &mapResolver{
+		runtimes: map[host.ID]host.Runtime{
+			"host-a": {
+				Target:    host.Target{HostID: "host-a", Revision: 1, ConnectionRevision: 1},
+				Processes: factory,
+			},
+		},
+	}
+	mgr := terminal.NewManager(time.Second)
+	defer mgr.CloseHost("host-a")
+	handler := NewHandlerWithResolver(store, resolver, mgr, DefaultOptions(), nil, nil)
+	mux := http.NewServeMux()
+	mux.Handle("GET /ws/{hostId}/{session}", handler)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	tkt, _, err := store.IssueForTarget("host-a", 1, sessName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(
+		ctx,
+		wsURL(ts, "/ws/host-a/"+url.PathEscape(sessName)+"?ticket="+url.QueryEscape(tkt)),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeConn(conn)
+
+	deadline := time.Now().Add(time.Second)
+	for len(factory.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := factory.snapshot()
+	if len(got) != 1 || got[0] != sessName {
+		t.Fatalf("expected NewProcess called with %q, got %v", sessName, got)
 	}
 }

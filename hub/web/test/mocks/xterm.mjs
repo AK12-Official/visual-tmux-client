@@ -10,11 +10,16 @@ export class Terminal {
   open() {}
   onData() {}
   onBinary() {}
-  attachCustomKeyEventHandler() {}
+  attachCustomKeyEventHandler(fn) {
+    this.customKeyHandler = fn
+  }
   onResize() {}
   write() {}
   getSelection() {
     return null
+  }
+  selectAll() {
+    this.selectAllCalled = true
   }
   focus() {}
   dispose() {}

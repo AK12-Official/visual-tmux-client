@@ -196,3 +196,40 @@ void vtcCancelOwnedDialogs(void *window) {
         [parent endSheet:sheet returnCode:NSModalResponseCancel];
     }
 }
+
+static void vtcPerformEditAction(void *window, NSString *js, SEL fallback) {
+    NSWindow *parent = (__bridge NSWindow *)window;
+    WKWebView *view = parent ? vtcFindWebView(parent.contentView) : nil;
+    if (!parent || !view || [NSApp keyWindow] != parent) {
+        [NSApp sendAction:fallback to:nil from:nil];
+        return;
+    }
+    id responder = parent.firstResponder;
+    BOOL webViewFocused = (responder == view) ||
+        ([responder isKindOfClass:[NSView class]] && [(NSView *)responder isDescendantOf:view]);
+    if (!webViewFocused) {
+        [NSApp sendAction:fallback to:nil from:nil];
+        return;
+    }
+    [view evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        if (error || ![result respondsToSelector:@selector(boolValue)] || ![result boolValue]) {
+            [NSApp sendAction:fallback to:nil from:nil];
+        }
+    }];
+}
+
+void vtcPerformCopy(void *window) {
+    vtcPerformEditAction(
+        window,
+        @"window.__vtcCopyTerminalSelection ? window.__vtcCopyTerminalSelection() : false",
+        @selector(copy:)
+    );
+}
+
+void vtcPerformSelectAll(void *window) {
+    vtcPerformEditAction(
+        window,
+        @"window.__vtcSelectAllTerminal ? window.__vtcSelectAllTerminal() : false",
+        @selector(selectAll:)
+    );
+}
