@@ -1,6 +1,6 @@
 # Desktop development and operation
 
-Desktop mode hosts the existing Vue interface in a Wails v3.0.0 window, with the existing Go HTTP/WebSocket backend in the same process. It is an experimental entry. The [verification record](desktop-verification.md) separates native builds, automated real-WebView probes, manual interaction and package acceptance; it is the authority for what has actually passed.
+Desktop mode hosts the existing Vue interface in a Wails v3.0.0 window, with the existing Go HTTP/WebSocket backend in the same process. Official GitHub Releases publish desktop packages for Ubuntu 24.04 amd64 (`.deb`) and macOS arm64/amd64 (ad-hoc signed `.app` ZIP) alongside the four headless archives. The [verification record](desktop-verification.md) records the native builds, automated real-WebView probes, manual interaction and package acceptance evidence.
 
 ## Native build
 
@@ -82,15 +82,23 @@ Closing the only window and Application → Quit / Cmd+Q / Ctrl+Q use the same c
 
 On startup failure, check the native diagnostic window, explicit configuration paths and whether another process owns the state. On backend failure, the owned listener and registry are released before reporting the failure. Restart the application after addressing the cause. The original server command remains available for rollback: close the desktop, then start `visual-tmux-client --config <the-same-explicit-config>`. Keep the host database and matching master key together; see the main README's backup instructions.
 
-## Development packages and verification
+## Packages, signing, and verification
 
-After building a native binary from the repository root:
+After building a native binary from the repository root (or run `make package-desktop`):
 
 ```sh
 DESKTOP_BINARY=./visual-tmux-desktop sh scripts/package-desktop.sh
 ```
 
-The script produces an Ubuntu amd64 DEB with GTK4/WebKitGTK runtime dependencies, launcher and icon, or an architecture-specific macOS `.app` ZIP with its icon. It stops when an icon file is missing. The DEB includes a narrowly attached AppArmor profile for `/usr/bin/visual-tmux-desktop`, allowing WebKit to create its renderer sandbox under Ubuntu 24.04 namespace restrictions. Install/remove hooks load/unload only that profile when AppArmor is enabled. The macOS development archive is labeled `development-unsigned`: it uses ad-hoc signing with no Developer ID or notarization. These are development artifacts, not a desktop release. CI publishes them as workflow artifacts and preserves existing headless releases.
+The script produces an Ubuntu amd64 DEB (`visual-tmux-desktop_<version>_amd64.deb`) with GTK4/WebKitGTK runtime dependencies, launcher and icon, or an architecture-specific macOS `.app` ZIP (`visual-tmux-desktop_<version>_darwin_<arch>.zip`) with its icon. It stops when an icon file is missing. The DEB includes a narrowly attached AppArmor profile for `/usr/bin/visual-tmux-desktop`, allowing WebKit to create its renderer sandbox under Ubuntu 24.04 namespace restrictions. Install/remove hooks load/unload only that profile when AppArmor is enabled.
+
+Official release tags (`refs/tags/v*`) build and verify these three desktop packages inside `.github/workflows/ci.yml` and publish them in GitHub Releases together with the four headless archives and a unified `checksums.txt`. The macOS release archive is ad-hoc signed without an Apple Developer ID certificate or notarization; if macOS Gatekeeper blocks the first launch of a downloaded app, clear the quarantine attribute and reopen it:
+
+```sh
+xattr -cr "/Applications/Visual Tmux Client.app"
+```
+
+Setting `DESKTOP_CHANNEL=dev` (used by `.github/workflows/desktop-compatibility.yml` on pull requests) labels the DEB description as a development build and names the macOS archive `*_development-unsigned.zip` so compatibility workflow artifacts remain distinct from official releases.
 
 ### Application icon
 

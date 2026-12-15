@@ -2,6 +2,7 @@
 .agents/
 .codex/
 .claude/
+.codebuddy/
 .mcp.json
 
 # Dependencies
@@ -10,10 +11,12 @@ node_modules/
 # Build output
 dist/
 release/
+desktop-packages/
 coverage/
 hub/hub
 hub/visual-tmux-client
 /visual-tmux-client
+/visual-tmux-desktop
 
 # Local configuration and secrets
 .env

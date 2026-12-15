@@ -53,8 +53,10 @@ func TestReleaseCannotBypassValidation(t *testing.T) {
 	}
 	for name, want := range map[string][]string{
 		"changes": nil, "validate": {"changes"}, "package": {"changes", "validate"},
-		"assemble": {"changes", "validate", "package"}, "test": {"changes", "validate", "package", "assemble"},
-		"publish": {"changes", "test", "assemble"},
+		"package-desktop": {"changes", "validate"},
+		"assemble":        {"changes", "validate", "package", "package-desktop"},
+		"test":            {"changes", "validate", "package", "package-desktop", "assemble"},
+		"publish":         {"changes", "test", "assemble"},
 	} {
 		job, ok := workflow.Jobs[name]
 		if !ok {
@@ -66,9 +68,16 @@ func TestReleaseCannotBypassValidation(t *testing.T) {
 		if job.ContinueOnError {
 			t.Errorf("%s must fail closed", name)
 		}
+		wantAssembleCondition := "always() && needs.changes.outputs.full == 'true' && " +
+			"needs.validate.result == 'success' && needs.package.result == 'success' && " +
+			"(needs.package-desktop.result == 'success' || " +
+			"(!startsWith(github.ref, 'refs/tags/v') && needs.package-desktop.result == 'skipped'))"
 		wantCondition := map[string]string{
-			"validate": "needs.changes.outputs.full == 'true'", "test": "always()",
-			"publish": "success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+			"validate":        "needs.changes.outputs.full == 'true'",
+			"package-desktop": "startsWith(github.ref, 'refs/tags/v')",
+			"assemble":        wantAssembleCondition,
+			"test":            "always()",
+			"publish":         "success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
 		}[name]
 		if job.If != wantCondition {
 			t.Errorf("%s has unsafe condition %q", name, job.If)

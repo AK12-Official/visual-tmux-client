@@ -19,7 +19,7 @@
   - 默认打开当前活动窗格的工作目录，支持将文件路径一键插入终端输入行。
 - **双语界面与桌面端**
   - 内置简体中文 / 英文界面及双语 `tmux` 使用指南。
-  - 提供无头 Web 服务（`visual-tmux-client`）与实验性原生桌面应用（`visual-tmux-desktop`）两种形态。
+  - 提供原生桌面应用（`visual-tmux-desktop`）与无头 Web 服务（`visual-tmux-client`）两种形态。
 
 ## 运行要求
 
@@ -27,6 +27,22 @@
 - **源码构建**：Go 1.26.3+（桌面端固定 1.26.10）与 Node.js 24+。
 
 ## 快速开始
+
+### 桌面应用模式（`visual-tmux-desktop`）
+
+桌面版使用 Wails v3 原生窗口承载相同的 Vue 前端与 Go 后端，并在本地回环自动完成鉴权登录。可直接从 [Releases](https://github.com/AK12-Official/visual-tmux-client/releases) 页面下载对应平台的安装包：
+
+- **macOS（`arm64` / `amd64`，macOS 12+）**：下载 `visual-tmux-desktop_<version>_darwin_arm64.zip`（Apple Silicon）或 `visual-tmux-desktop_<version>_darwin_amd64.zip`（Intel），解压后将 `Visual Tmux Client.app` 移入 `/Applications`。
+  - 当前发布包使用 ad-hoc 签名，未经过 Apple Developer ID 公证。若首次打开被 macOS Gatekeeper 拦截，运行以下命令移除隔离属性后重新打开即可：
+    ```sh
+    xattr -cr "/Applications/Visual Tmux Client.app"
+    ```
+- **Ubuntu 24.04（`amd64`）**：下载 `visual-tmux-desktop_<version>_amd64.deb`，使用 `apt` 安装以自动配置 GTK4/WebKitGTK 依赖及 AppArmor 规则：
+  ```sh
+  sudo apt install ./visual-tmux-desktop_<version>_amd64.deb
+  ```
+
+更多配置、源码编译、AppArmor 及平台细节请参阅 [docs/desktop.md](docs/desktop.md)。
 
 ### Web 服务模式（`visual-tmux-client`）
 
@@ -45,24 +61,6 @@ VISUAL_TMUX_CLIENT_TOKEN="$(openssl rand -base64 32)" ./visual-tmux-client
 # 指定自定义 YAML 配置文件
 ./visual-tmux-client --config configs/visual-tmux-client.example.yaml
 ```
-
-### 桌面应用模式（`visual-tmux-desktop`，实验性）
-
-桌面版使用 Wails v3 原生窗口承载相同的 Vue 前端与 Go 后端，并在本地回环自动完成鉴权登录。
-
-```sh
-npm --prefix hub/web ci && npm --prefix hub/web run build
-cd hub
-# Linux（需安装 pkg-config、libgtk-4-dev、libwebkitgtk-6.0-dev）
-CGO_ENABLED=1 go build -tags desktop -o ../visual-tmux-desktop ./cmd/visual-tmux-desktop
-# macOS（需安装 Xcode Command Line Tools）
-MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
-  -ldflags '-extldflags=-mmacosx-version-min=12.0' \
-  -o ../visual-tmux-desktop ./cmd/visual-tmux-desktop
-../visual-tmux-desktop
-```
-
-打包方式、AppArmor 配置及各平台说明请参阅 [docs/desktop.md](docs/desktop.md) 与 [docs/desktop-verification.md](docs/desktop-verification.md)。
 
 > **终端选中与复制提示**：由于 VTC 默认开启 tmux 鼠标模式以支持滚轮滚动，在 macOS 上请按住 **`Option` + 鼠标左键拖拽**（再按 **`Cmd+C`**），在 Linux/Windows 上按住 **`Shift` + 拖拽**（再按 **`Ctrl+C`** 或 **`Ctrl+Shift+C`**）进行本地文本选中与复制。
 
@@ -101,12 +99,14 @@ MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
 ## 构建与开发
 
 ```sh
-make build      # 构建前端并编译 hub/visual-tmux-client
-make test       # 运行前端测试、Go 测试与 go vet
-make lint       # 运行 golangci-lint（v2.13.2）
-make fmt        # 格式化 Go 源码
-make package    # 在 release/ 目录生成发布包
-make clean      # 清理构建产物
+make build           # 构建前端并编译 hub/visual-tmux-client
+make build-desktop   # 构建前端并编译 ./visual-tmux-desktop（需要 CGO）
+make test            # 运行前端测试、Go 测试与 go vet
+make lint            # 运行 golangci-lint（v2.13.2）
+make fmt             # 格式化 Go 源码
+make package         # 在 release/ 目录生成 Web 服务发布包
+make package-desktop # 在 desktop-packages/ 目录生成原生桌面安装包
+make clean           # 清理构建产物
 ```
 
 多平台打包示例：

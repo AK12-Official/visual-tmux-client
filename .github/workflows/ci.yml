@@ -159,8 +159,125 @@ jobs:
           path: visual-tmux-client_*.tar.gz
           if-no-files-found: error
 
+  package-desktop:
+    needs: [changes, validate]
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+            arch: amd64
+          - os: darwin
+            runner: macos-15
+            arch: arm64
+          - os: darwin
+            runner: macos-15-intel
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: go1.26.10
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: hub/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: hub/web/dist/
+      - name: Install Linux native desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          for source in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources /etc/apt/apt-mirrors.txt; do
+            if [ -f "$source" ]; then
+              sudo sed -i \
+                -e 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+                -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+                -e 's|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' "$source"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=30 install --yes --no-install-recommends \
+            pkg-config libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11
+      - name: Build desktop release binary
+        working-directory: hub
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          mkdir -p ../desktop-build
+          native_linker_flags=''
+          if [ "$RUNNER_OS" = macOS ]; then
+            native_linker_flags='-extldflags=-mmacosx-version-min=12.0'
+          fi
+          CGO_ENABLED=1 go build -trimpath -tags desktop \
+            -ldflags "-s -w -X main.version=$VERSION $native_linker_flags" \
+            -o ../desktop-build/visual-tmux-desktop ./cmd/visual-tmux-desktop
+          test "$(../desktop-build/visual-tmux-desktop --version)" = "$VERSION"
+      - name: Package desktop release artifact
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+        run: |
+          DESKTOP_VERSION="$VERSION" DESKTOP_CHANNEL=release \
+            DESKTOP_BINARY=desktop-build/visual-tmux-desktop \
+            OUTPUT_DIR=desktop-release sh scripts/package-desktop.sh
+      - name: Verify packaged Ubuntu DEB
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+        run: |
+          deb="desktop-release/visual-tmux-desktop_${VERSION}_amd64.deb"
+          test -s "$deb"
+          sudo apt-get install --yes "$PWD/$deb"
+          test "$(/usr/bin/visual-tmux-desktop --version)" = "$VERSION"
+          test -f /usr/share/applications/io.github.ak12official.visualtmuxclient.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/visual-tmux-client.svg
+          mkdir -p "$RUNNER_TEMP/vtc-empty-path"
+          GSK_RENDERER=cairo GDK_DEBUG=no-portals dbus-run-session -- xvfb-run -a \
+            env PATH="$RUNNER_TEMP/vtc-empty-path" /usr/bin/visual-tmux-desktop --spike --probe
+      - name: Verify packaged macOS app through Launch Services
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p packaged-launch
+          archive="desktop-release/visual-tmux-desktop_${VERSION}_darwin_${TARGET_ARCH}.zip"
+          test -s "$archive"
+          ditto -x -k "$archive" packaged-launch
+          app="$PWD/packaged-launch/Visual Tmux Client.app"
+          codesign --verify --strict "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$VERSION"
+          test -f "$app/Contents/Resources/$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")"
+          test "$("$app/Contents/MacOS/visual-tmux-desktop" --version)" = "$VERSION"
+          grep -F 'Ad-hoc signed release build' "$app/Contents/Resources/SIGNING.txt"
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/open -n -W -a "$app" \
+            --env PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            --stdout "$PWD/packaged-launch/stdout.log" --stderr "$PWD/packaged-launch/stderr.log" \
+            --args --spike --probe-startup
+          cat packaged-launch/stderr.log
+          /usr/bin/grep -F 'spike: minimal package PATH: true' packaged-launch/stderr.log
+          /usr/bin/grep -F 'spike: PASS authenticated HTTP action and both reload modes' packaged-launch/stderr.log
+          /usr/bin/grep -F 'spike: frontend approved quit after preference flush' packaged-launch/stderr.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: desktop-release/*
+          if-no-files-found: error
+
   assemble:
-    needs: [changes, validate, package]
+    needs: [changes, validate, package, package-desktop]
+    if: always() && needs.changes.outputs.full == 'true' && needs.validate.result == 'success' && needs.package.result == 'success' && (needs.package-desktop.result == 'success' || (!startsWith(github.ref, 'refs/tags/v') && needs.package-desktop.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -172,13 +289,26 @@ jobs:
         working-directory: artifacts
         env:
           VERSION: ${{ needs.changes.outputs.version }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
             archive="visual-tmux-client_${VERSION}_${target}.tar.gz"
             test -s "$archive"
             tar -tzf "$archive" > /dev/null
           done
-          sha256sum visual-tmux-client_*.tar.gz > checksums.txt
+          if [ "$IS_TAG" = "true" ]; then
+            deb="visual-tmux-desktop_${VERSION}_amd64.deb"
+            test -s "$deb"
+            dpkg-deb --info "$deb" > /dev/null
+            for arch in amd64 arm64; do
+              zip="visual-tmux-desktop_${VERSION}_darwin_${arch}.zip"
+              test -s "$zip"
+              unzip -tqq "$zip"
+            done
+            sha256sum visual-tmux-client_*.tar.gz visual-tmux-desktop_* > checksums.txt
+          else
+            sha256sum visual-tmux-client_*.tar.gz > checksums.txt
+          fi
           sha256sum --check checksums.txt
       - uses: actions/upload-artifact@v7
         with:
@@ -188,7 +318,7 @@ jobs:
 
   # Keep the historical required check name stable, including docs-only PRs.
   test:
-    needs: [changes, validate, package, assemble]
+    needs: [changes, validate, package, package-desktop, assemble]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -202,6 +332,7 @@ jobs:
       - name: Require every expected job to succeed
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: node scripts/ci-status.mjs
 
   publish:

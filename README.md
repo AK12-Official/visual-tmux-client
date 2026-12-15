@@ -19,7 +19,7 @@
   - Opens at the active pane's working directory and lets you insert file paths directly into the terminal.
 - **Bilingual UI & Desktop Mode**
   - English and Simplified Chinese interface with a built-in bilingual `tmux` guide.
-  - Available as a headless web server (`visual-tmux-client`) or an experimental native desktop app (`visual-tmux-desktop`).
+  - Available as a native desktop app (`visual-tmux-desktop`) or a headless web server (`visual-tmux-client`).
 
 ## Requirements
 
@@ -27,6 +27,22 @@
 - **Build from source**: Go 1.26.3+ (1.26.10 pinned for desktop) and Node.js 24+.
 
 ## Quick Start
+
+### Desktop App (`visual-tmux-desktop`)
+
+The desktop app hosts the same Vue UI and Go backend inside a native Wails v3 window with automatic loopback sign-in. Download a package from the [Releases](https://github.com/AK12-Official/visual-tmux-client/releases) page:
+
+- **macOS (`arm64` / `amd64`, macOS 12+)**: Download `visual-tmux-desktop_<version>_darwin_arm64.zip` (Apple Silicon) or `visual-tmux-desktop_<version>_darwin_amd64.zip` (Intel), unzip it, and move `Visual Tmux Client.app` to `/Applications`.
+  - Release builds are ad-hoc signed without Apple Developer ID notarization. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute and open the app again:
+    ```sh
+    xattr -cr "/Applications/Visual Tmux Client.app"
+    ```
+- **Ubuntu 24.04 (`amd64`)**: Download `visual-tmux-desktop_<version>_amd64.deb` and install it with `apt` so GTK4/WebKitGTK dependencies and the AppArmor profile are configured automatically:
+  ```sh
+  sudo apt install ./visual-tmux-desktop_<version>_amd64.deb
+  ```
+
+See [docs/desktop.md](docs/desktop.md) for configuration, source builds, AppArmor, and platform notes.
 
 ### Web Server (`visual-tmux-client`)
 
@@ -45,24 +61,6 @@ VISUAL_TMUX_CLIENT_TOKEN="$(openssl rand -base64 32)" ./visual-tmux-client
 # Load a custom YAML configuration
 ./visual-tmux-client --config configs/visual-tmux-client.example.yaml
 ```
-
-### Desktop App (`visual-tmux-desktop`, experimental)
-
-The desktop entry embeds the same web UI and Go backend inside a native Wails v3 window with automatic loopback sign-in.
-
-```sh
-npm --prefix hub/web ci && npm --prefix hub/web run build
-cd hub
-# Linux (requires pkg-config, libgtk-4-dev, libwebkitgtk-6.0-dev)
-CGO_ENABLED=1 go build -tags desktop -o ../visual-tmux-desktop ./cmd/visual-tmux-desktop
-# macOS (requires Xcode Command Line Tools)
-MACOSX_DEPLOYMENT_TARGET=12.0 CGO_ENABLED=1 go build -tags desktop \
-  -ldflags '-extldflags=-mmacosx-version-min=12.0' \
-  -o ../visual-tmux-desktop ./cmd/visual-tmux-desktop
-../visual-tmux-desktop
-```
-
-See [docs/desktop.md](docs/desktop.md) and [docs/desktop-verification.md](docs/desktop-verification.md) for packaging, AppArmor, and platform notes.
 
 > **Terminal text selection tip**: Because VTC enables `mouse on` in tmux for wheel scrolling, hold **`Option` + drag** on macOS (then press **`Cmd+C`**) or **`Shift` + drag** on Linux/Windows (then press **`Ctrl+C`** / **`Ctrl+Shift+C`**) to select and copy text locally.
 
@@ -101,12 +99,14 @@ See [configs/visual-tmux-client.example.yaml](configs/visual-tmux-client.example
 ## Build & Development
 
 ```sh
-make build      # Build frontend and compile hub/visual-tmux-client
-make test       # Run frontend tests, Go tests, and go vet
-make lint       # Run golangci-lint (v2.13.2)
-make fmt        # Format Go source files
-make package    # Build release archive(s) under release/
-make clean      # Remove build outputs
+make build           # Build frontend and compile hub/visual-tmux-client
+make build-desktop   # Build frontend and compile ./visual-tmux-desktop (CGO required)
+make test            # Run frontend tests, Go tests, and go vet
+make lint            # Run golangci-lint (v2.13.2)
+make fmt             # Format Go source files
+make package         # Build headless release archive(s) under release/
+make package-desktop # Build native desktop package under desktop-packages/
+make clean           # Remove build outputs
 ```
 
 Cross-platform packaging example:
