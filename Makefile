@@ -1,4 +1,4 @@
-VERSION ?= 0.6.4
+VERSION ?= 0.7.0
 GOLANGCI_LINT_VERSION ?= 2.13.2
 DESKTOP_BINARY ?= visual-tmux-desktop
 DESKTOP_LDFLAGS = -s -w -X main.version=$(VERSION)
