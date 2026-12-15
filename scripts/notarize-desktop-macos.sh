@@ -51,7 +51,11 @@ xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 codesign --verify --deep --strict "$app"
 spctl --assess --type execute --verbose=2 "$app"
-name=$(basename "$input" _development-unsigned.zip)
-test "$name" != "$(basename "$input")"
+base=$(basename "$input")
+case "$base" in
+  *_development-unsigned.zip) name=${base%_development-unsigned.zip} ;;
+  *_darwin_arm64.zip|*_darwin_amd64.zip) name=${base%.zip} ;;
+  *) echo "Unsupported input archive name: $base" >&2; exit 1 ;;
+esac
 ditto -c -k --keepParent "$app" "$staging/verified.zip"
 mv "$staging/verified.zip" "$output_dir/${name}_developer-id-notarized.zip"

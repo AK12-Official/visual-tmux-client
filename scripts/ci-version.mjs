@@ -17,19 +17,25 @@ export function buildVersion(version, ref, sha) {
   return `${version}-dev.${sha.slice(0, 7)}`;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const pkg = JSON.parse(readFileSync('hub/web/package.json', 'utf8'));
-  const lock = JSON.parse(readFileSync('hub/web/package-lock.json', 'utf8'));
-  const makefile = readFileSync('Makefile', 'utf8');
-  const packaging = readFileSync('scripts/package.sh', 'utf8');
+export function checkSourceVersions({ pkg, lock, makefile, packaging, desktopPackaging }) {
   const versions = [
     lock.version,
     lock.packages[''].version,
     /^VERSION \?= (.+)$/m.exec(makefile)?.[1],
     /version=\$\{VERSION:-([^}]+)\}/.exec(packaging)?.[1],
+    /version=\$\{DESKTOP_VERSION:-([^}]+)\}/.exec(desktopPackaging)?.[1],
   ];
   if (versions.some(version => version !== pkg.version)) {
     throw new Error('Source version defaults and package lock must agree');
   }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const pkg = JSON.parse(readFileSync('hub/web/package.json', 'utf8'));
+  const lock = JSON.parse(readFileSync('hub/web/package-lock.json', 'utf8'));
+  const makefile = readFileSync('Makefile', 'utf8');
+  const packaging = readFileSync('scripts/package.sh', 'utf8');
+  const desktopPackaging = readFileSync('scripts/package-desktop.sh', 'utf8');
+  checkSourceVersions({ pkg, lock, makefile, packaging, desktopPackaging });
   console.log(`version=${buildVersion(pkg.version, process.env.GITHUB_REF ?? '', process.env.GITHUB_SHA ?? '')}`);
 }

@@ -4,9 +4,14 @@ set -eu
 umask 022
 
 project_dir=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=${DESKTOP_VERSION:-0.6.4-desktop.dev}
+version=${DESKTOP_VERSION:-0.6.4}
+channel=${DESKTOP_CHANNEL:-release}
 output_dir=${OUTPUT_DIR:-"$project_dir/desktop-packages"}
 binary=${DESKTOP_BINARY:?Set DESKTOP_BINARY to a natively built visual-tmux-desktop}
+case "$channel" in
+  release|dev) ;;
+  *) echo "DESKTOP_CHANNEL must be 'release' or 'dev' (got '$channel')" >&2; exit 1 ;;
+esac
 case "$version" in
   [0-9]*) ;;
   *) echo 'DESKTOP_VERSION must start with a digit' >&2; exit 1 ;;
@@ -40,6 +45,13 @@ case "$(uname -s)/$(uname -m)" in
     cp "$icon_svg" "$root/usr/share/icons/hicolor/scalable/apps/"
     cp "$project_dir/LICENSE" "$root/usr/share/doc/visual-tmux-desktop/copyright"
     cp "$project_dir/docs/desktop-verification.md" "$root/usr/share/doc/visual-tmux-desktop/VERIFICATION.md"
+    if [ "$channel" = dev ]; then
+      deb_summary='Visual tmux desktop workspace (development build)'
+      deb_note=' Runtime acceptance remains subject to the included verification matrix.'
+    else
+      deb_summary='Visual tmux desktop workspace'
+      deb_note=' Manage local and remote SSH tmux sessions and files from a native desktop window.'
+    fi
     cat > "$root/DEBIAN/control" <<CONTROL
 Package: visual-tmux-desktop
 Version: $version
@@ -49,14 +61,18 @@ Section: utils
 Priority: optional
 Depends: libgtk-4-1 (>= 4.14), libwebkitgtk-6.0-4 (>= 2.44), libc6 (>= 2.39), xdg-utils
 Recommends: tmux
-Description: Visual tmux desktop workspace (development build)
+Description: $deb_summary
  Embeds the Vue interface and Go backend. No Go or Node runtime is needed.
- Runtime acceptance remains subject to the included verification matrix.
+$deb_note
 CONTROL
     dpkg-deb --build --root-owner-group "$root" "$output_dir/visual-tmux-desktop_${version}_amd64.deb"
     ;;
   Darwin/arm64|Darwin/x86_64)
     arch=$(uname -m)
+    case "$arch" in
+      arm64) goarch=arm64 ;;
+      x86_64) goarch=amd64 ;;
+    esac
     test -f "$icon_icns" || { echo "missing $icon_icns; run scripts/generate-app-icon.sh on macOS" >&2; exit 1; }
     app="$staging/Visual Tmux Client.app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -83,11 +99,17 @@ PLIST
     codesign --force --sign - "$app/Contents/MacOS/visual-tmux-desktop"
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
-    printf '%s\n' 'Development build: ad-hoc signed, no Developer ID or notarization.' > "$app/Contents/Resources/SIGNING.txt"
+    if [ "$channel" = dev ]; then
+      printf '%s\n' 'Development build: ad-hoc signed, no Developer ID or notarization.' > "$app/Contents/Resources/SIGNING.txt"
+      archive_name="visual-tmux-desktop_${version}_${arch}_development-unsigned.zip"
+    else
+      printf '%s\n' 'Ad-hoc signed release build (no Apple Developer ID or notarization).' > "$app/Contents/Resources/SIGNING.txt"
+      archive_name="visual-tmux-desktop_${version}_darwin_${goarch}.zip"
+    fi
     # Include the label before signing again; the resource seal covers it.
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
-    ditto -c -k --keepParent "$app" "$output_dir/visual-tmux-desktop_${version}_${arch}_development-unsigned.zip"
+    ditto -c -k --keepParent "$app" "$output_dir/$archive_name"
     ;;
   *) echo 'Build packages natively on Ubuntu 24.04 amd64 or macOS arm64/amd64' >&2; exit 1 ;;
 esac

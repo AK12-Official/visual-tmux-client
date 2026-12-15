@@ -131,17 +131,23 @@ jobs:
       - name: Verify transport-independent desktop code
         working-directory: hub
         run: go test -race ./internal/config ./internal/desktop ./internal/desktop/spike ./internal/app
+      - name: Resolve development build version
+        id: dev-version
+        run: node scripts/ci-version.mjs >> "$GITHUB_OUTPUT"
       - name: Build native compatibility entry and verify headless independence
         id: native-build
         working-directory: hub
+        env:
+          VERSION: ${{ steps.dev-version.outputs.version }}
         run: |
           mkdir -p ../desktop-build
           native_linker_flags=''
           if [ "$RUNNER_OS" = macOS ]; then
             native_linker_flags='-extldflags=-mmacosx-version-min=12.0'
           fi
-          go build -tags desktop -ldflags "-X main.defaultSpike=true $native_linker_flags" -o ../desktop-build/visual-tmux-desktop-spike ./cmd/visual-tmux-desktop
-          go build -tags desktop -ldflags "$native_linker_flags" -o ../desktop-build/visual-tmux-desktop ./cmd/visual-tmux-desktop
+          go build -tags desktop -ldflags "-X main.defaultSpike=true -X main.version=$VERSION $native_linker_flags" -o ../desktop-build/visual-tmux-desktop-spike ./cmd/visual-tmux-desktop
+          go build -tags desktop -ldflags "-X main.version=$VERSION $native_linker_flags" -o ../desktop-build/visual-tmux-desktop ./cmd/visual-tmux-desktop
+          test "$(../desktop-build/visual-tmux-desktop --version)" = "$VERSION"
           CGO_ENABLED=0 go build -o ../desktop-build/visual-tmux-client ./cmd/visual-tmux-client
           ../desktop-build/visual-tmux-client --version
       - name: Verify native signal cleanup
@@ -231,7 +237,9 @@ jobs:
       - name: Package development desktop application
         id: native-package
         if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
-        run: DESKTOP_BINARY=desktop-build/visual-tmux-desktop sh scripts/package-desktop.sh
+        env:
+          VERSION: ${{ steps.dev-version.outputs.version }}
+        run: DESKTOP_VERSION="$VERSION" DESKTOP_CHANNEL=dev DESKTOP_BINARY=desktop-build/visual-tmux-desktop sh scripts/package-desktop.sh
       - name: Install and exercise packaged Ubuntu application
         if: ${{ !cancelled() && steps.native-package.outcome == 'success' && runner.os == 'Linux' }}
         run: |

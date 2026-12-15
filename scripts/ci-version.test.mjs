@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildVersion } from './ci-version.mjs';
+import { buildVersion, checkSourceVersions } from './ci-version.mjs';
 
 const sha = 'a'.repeat(40);
 test('release tag must exactly match the stable source version', () => {
@@ -19,4 +19,16 @@ test('reject malformed source versions and commit identifiers', () => {
     assert.throws(() => buildVersion(version, 'refs/heads/main', sha));
   }
   assert.throws(() => buildVersion('0.5.0', 'refs/heads/main', 'short'));
+});
+test('source version check includes desktop packaging default', () => {
+  const base = {
+    pkg: { version: '0.7.0' },
+    lock: { version: '0.7.0', packages: { '': { version: '0.7.0' } } },
+    makefile: 'VERSION ?= 0.7.0\n',
+    packaging: 'version=${VERSION:-0.7.0}\n',
+    desktopPackaging: 'version=${DESKTOP_VERSION:-0.7.0}\n',
+  };
+  assert.doesNotThrow(() => checkSourceVersions(base));
+  assert.throws(() => checkSourceVersions({ ...base, desktopPackaging: 'version=${DESKTOP_VERSION:-0.6.4}\n' }));
+  assert.throws(() => checkSourceVersions({ ...base, desktopPackaging: 'version=${DESKTOP_VERSION:-0.7.0-desktop.dev}\n' }));
 });
