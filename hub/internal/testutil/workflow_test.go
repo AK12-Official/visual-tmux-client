@@ -68,10 +68,14 @@ func TestReleaseCannotBypassValidation(t *testing.T) {
 		if job.ContinueOnError {
 			t.Errorf("%s must fail closed", name)
 		}
+		wantAssembleCondition := "always() && needs.changes.outputs.full == 'true' && " +
+			"needs.validate.result == 'success' && needs.package.result == 'success' && " +
+			"(needs.package-desktop.result == 'success' || " +
+			"(!startsWith(github.ref, 'refs/tags/v') && needs.package-desktop.result == 'skipped'))"
 		wantCondition := map[string]string{
 			"validate":        "needs.changes.outputs.full == 'true'",
 			"package-desktop": "startsWith(github.ref, 'refs/tags/v')",
-			"assemble":        "always() && needs.changes.outputs.full == 'true' && needs.validate.result == 'success' && needs.package.result == 'success' && (needs.package-desktop.result == 'success' || (!startsWith(github.ref, 'refs/tags/v') && needs.package-desktop.result == 'skipped'))",
+			"assemble":        wantAssembleCondition,
 			"test":            "always()",
 			"publish":         "success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
 		}[name]
