@@ -967,6 +967,8 @@ func NewRouterWithResolver(
 	mux.Handle("DELETE /api/hosts/{hostId}/sessions/{name}", auth(http.HandlerFunc(state.killSession)))
 	mux.Handle("GET /api/hosts/{hostId}/sessions/{name}/working-directory",
 		auth(http.HandlerFunc(state.sessionWorkingDirectory)))
+	mux.Handle("POST /api/hosts/{hostId}/terminal-paste-image",
+		auth(http.HandlerFunc(state.stageTerminalPasteImage)))
 	mux.Handle("POST /api/ws-ticket", auth(http.HandlerFunc(state.issueTicket)))
 
 	// File API (Authenticated). read and download share a handler but stay

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"os"
@@ -54,6 +55,10 @@ func attachDownload(
 		}
 	}
 	controller.Bridge.AttachDownload(enabled, limit, chooseDestination)
+	attachClipboardActions(controller, native)
+}
+
+func attachClipboardActions(controller *desktop.Controller, native *application.App) {
 	controller.Bridge.Register("clipboard", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Text string `json:"text"`
@@ -71,5 +76,22 @@ func attachDownload(
 			return
 		}
 		desktop.WriteJSON(w, map[string]bool{"ok": true})
+	}))
+	controller.Bridge.Register("clipboard-image", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{}
+		if desktop.DecodeJSON(r, &body) != nil {
+			http.Error(w, "invalid clipboard-image request", http.StatusBadRequest)
+			return
+		}
+		data, mimeType, ok := readNativeClipboardImage()
+		if !ok || len(data) == 0 {
+			desktop.WriteJSON(w, map[string]any{"hasImage": false})
+			return
+		}
+		desktop.WriteJSON(w, map[string]any{
+			"hasImage":   true,
+			"mimeType":   mimeType,
+			"dataBase64": base64.StdEncoding.EncodeToString(data),
+		})
 	}))
 }

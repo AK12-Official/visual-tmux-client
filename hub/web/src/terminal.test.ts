@@ -10,6 +10,7 @@ import {
   computeReconnectDelay,
   disposeTerminalSession,
   insertIntoTerminal,
+  parseOsc52WritePayload,
   renameTerminalSession,
   shouldThrottleActivity,
   TerminalSession,
@@ -131,7 +132,13 @@ test('TerminalSession initializes from configuration and setFontSize triggers re
     // Check configuration consumption
     assert.equal(termAny.options.scrollback, 2500)
     assert.equal(termAny.options.fontSize, 16)
-    assert.equal(termAny.options.macOptionClickForcesSelection, true)
+    assert.equal(termAny.options.macOptionClickForcesSelection, false)
+
+    // Verify unified Shift+drag selection forcing (and Option does not force selection)
+    const selectionSvc = termAny._core._selectionService
+    assert.equal(selectionSvc.shouldForceSelection({ shiftKey: true, altKey: false } as MouseEvent), true)
+    assert.equal(selectionSvc.shouldForceSelection({ shiftKey: false, altKey: true } as MouseEvent), false)
+    assert.equal(selectionSvc.shouldForceSelection({ shiftKey: false, altKey: false } as MouseEvent), false)
 
     // Verify setFontSize updates terminal option and calls fit.fit()
     const fitCallsBefore = fitAny.fitCount
@@ -931,6 +938,434 @@ test('desktop selection bridge copies and selects all only when terminal contain
       configurable: true,
       value: originalNavigator,
     })
+    resetConfigForTest()
+  }
+})
+
+test('parseOsc52WritePayload decodes UTF-8 and rejects queries, malformed, and oversized payloads', () => {
+  const utf8B64 = Buffer.from('远程终端内容 🎉', 'utf8').toString('base64')
+  assert.equal(parseOsc52WritePayload(`c;${utf8B64}`), '远程终端内容 🎉')
+  assert.equal(parseOsc52WritePayload(`;${utf8B64}`), '远程终端内容 🎉')
+
+  // Read queries, clears, and malformed payloads return null
+  assert.equal(parseOsc52WritePayload('c;?'), null)
+  assert.equal(parseOsc52WritePayload('c;'), null)
+  assert.equal(parseOsc52WritePayload('no-semicolon'), null)
+  assert.equal(parseOsc52WritePayload('c;!!!not-base64!!!'), null)
+
+  // Oversized payloads are rejected against the byte cap
+  const oversized = Buffer.alloc(100, 'a').toString('base64')
+  assert.equal(parseOsc52WritePayload(`c;${oversized}`, 64), null)
+})
+
+test('TerminalSession handles OSC 52 clipboard writes, ignores queries, and warns on failure', async () => {
+  setConfig(nonDefaultConfig)
+  const originalResizeObserver = globalThis.ResizeObserver
+  const originalWebSocket = globalThis.WebSocket
+  const originalLocation = globalThis.location
+  const originalFetch = globalThis.fetch
+  const originalNavigator = globalThis.navigator
+
+  class MockResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+  class MockWebSocket {
+    binaryType = 'blob'
+    readyState = 0
+    close() {}
+    send() {}
+  }
+
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+  globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket
+  globalThis.location = { protocol: 'http:', host: 'localhost:8080' } as Location
+  globalThis.fetch = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ticket: 't-osc' }),
+  })) as unknown as typeof fetch
+
+  const copiedTexts: string[] = []
+  let shouldRejectWrite = false
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      platform: 'MacIntel',
+      clipboard: {
+        writeText: async (text: string) => {
+          if (shouldRejectWrite) throw new Error('denied')
+          copiedTexts.push(text)
+        },
+      },
+    },
+  })
+
+  const notices: Array<{ msg: string; level?: string }> = []
+  const mockContainer = { clientWidth: 640, clientHeight: 480 } as HTMLElement
+  const session = new TerminalSession(
+    mockContainer,
+    's1',
+    {
+      onState: () => {},
+      onNotice: (msg, level) => notices.push({ msg, level }),
+    },
+    undefined,
+    'remote-1',
+  )
+
+  try {
+    const termAny = (session as any).term
+    const osc52 = termAny._oscHandlers.get(52) as (data: string) => boolean
+    assert.equal(typeof osc52, 'function')
+
+    const b64 = Buffer.from('remote copy 中文', 'utf8').toString('base64')
+    assert.equal(osc52(`c;${b64}`), true)
+    await Promise.resolve()
+    assert.deepEqual(copiedTexts, ['remote copy 中文'])
+
+    // Query must not write to clipboard
+    assert.equal(osc52('c;?'), true)
+    await Promise.resolve()
+    assert.deepEqual(copiedTexts, ['remote copy 中文'])
+
+    // Clipboard failure emits warning notice
+    shouldRejectWrite = true
+    resetLocaleForTest('en')
+    assert.equal(osc52(`c;${b64}`), true)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].level, 'warning')
+    assert.match(notices[0].msg, /Copy failed/)
+  } finally {
+    session.dispose()
+    globalThis.ResizeObserver = originalResizeObserver
+    globalThis.WebSocket = originalWebSocket
+    globalThis.location = originalLocation
+    globalThis.fetch = originalFetch
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: originalNavigator,
+    })
+    resetConfigForTest()
+  }
+})
+
+test('TerminalSession macOS Chinese IME guard commits first-press punctuation without duplicating xterm or CJK composition', async () => {
+  setConfig(nonDefaultConfig)
+  const originalResizeObserver = globalThis.ResizeObserver
+  const originalWebSocket = globalThis.WebSocket
+  const originalLocation = globalThis.location
+  const originalFetch = globalThis.fetch
+  const originalNavigator = globalThis.navigator
+
+  const sentFrames: string[] = []
+  const decoder = new TextDecoder()
+
+  class MockResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+  class MockWebSocket {
+    static OPEN = 1
+    binaryType = 'blob'
+    readyState = 1
+    onopen: (() => void) | null = null
+    close() {}
+    send(data: unknown) {
+      if (data instanceof Uint8Array) {
+        sentFrames.push(decoder.decode(data))
+      }
+    }
+  }
+
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+  globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket
+  globalThis.location = { protocol: 'http:', host: 'localhost:8080' } as Location
+  globalThis.fetch = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ticket: 't-ime' }),
+  })) as unknown as typeof fetch
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { platform: 'MacIntel' },
+  })
+
+  // Minimal EventTarget-backed textarea stub
+  const listeners = new Map<string, Array<(ev: any) => void>>()
+  const fakeTextarea = {
+    value: '',
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = listeners.get(type) ?? []
+      list.push(fn)
+      listeners.set(type, list)
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      const list = listeners.get(type) ?? []
+      listeners.set(
+        type,
+        list.filter((item) => item !== fn),
+      )
+    },
+    dispatch(type: string, ev: any) {
+      for (const fn of listeners.get(type) ?? []) fn(ev)
+    },
+  }
+
+  const mockContainer = {
+    clientWidth: 640,
+    clientHeight: 480,
+    ownerDocument: {
+      createElement: () => fakeTextarea,
+    },
+  } as unknown as HTMLElement
+
+  const session = new TerminalSession(mockContainer, 's1', {
+    onState: () => {},
+    onNotice: () => {},
+  })
+  // Wait for async connect() so ws is open
+  await new Promise((r) => setTimeout(r, 0))
+
+  try {
+    const termAny = (session as any).term
+    const emitXtermData = (d: string) => {
+      for (const fn of termAny._dataListeners) fn(d)
+    }
+
+    // (a) Real macOS WKWebView Chinese IME punctuation trace:
+    //     keydown(Shift) -> beforeinput(insertText) -> input(insertText, composed=true) -> keydown(229)
+    //     where xterm drops the 1st press; guard sends once without clearing textarea.value.
+    for (const ch of ['（', '）', '：', '“']) {
+      fakeTextarea.dispatch('keydown', { keyCode: 16, shiftKey: true })
+      fakeTextarea.dispatch('beforeinput', { inputType: 'insertText', data: ch, isComposing: false })
+      fakeTextarea.value += ch
+      fakeTextarea.dispatch('input', { inputType: 'insertText', data: ch, isComposing: false, composed: true })
+      fakeTextarea.dispatch('keydown', { keyCode: 229, shiftKey: true })
+      fakeTextarea.dispatch('keyup', { keyCode: 57, shiftKey: true })
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    assert.deepEqual(sentFrames, ['（', '）', '：', '“'])
+    assert.equal(fakeTextarea.value, '（）：“')
+
+    // (b) Press 2 when xterm's capture input listener emits via onData -> guard does NOT duplicate
+    sentFrames.length = 0
+    fakeTextarea.dispatch('beforeinput', { inputType: 'insertText', data: '）', isComposing: false })
+    emitXtermData('）')
+    fakeTextarea.value += '）'
+    fakeTextarea.dispatch('input', { inputType: 'insertText', data: '）', isComposing: false, composed: true })
+    fakeTextarea.dispatch('keydown', { keyCode: 229, shiftKey: true })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(sentFrames, ['）'])
+
+    // (c) Normal CJK composition does not duplicate
+    sentFrames.length = 0
+    fakeTextarea.dispatch('compositionstart', {})
+    fakeTextarea.dispatch('beforeinput', { inputType: 'insertFromComposition', data: '你好', isComposing: true })
+    fakeTextarea.value = '你好'
+    fakeTextarea.dispatch('input', { inputType: 'insertFromComposition', data: '你好', isComposing: true })
+    fakeTextarea.dispatch('compositionend', {})
+    emitXtermData('你好')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(sentFrames, ['你好'])
+
+    // (d) Non-macOS platform is unaffected
+    sentFrames.length = 0
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'Linux x86_64' },
+    })
+    fakeTextarea.dispatch('beforeinput', { inputType: 'insertText', data: '(', isComposing: false })
+    fakeTextarea.value += '('
+    fakeTextarea.dispatch('input', { inputType: 'insertText', data: '(', isComposing: false })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(sentFrames, [])
+  } finally {
+    session.dispose()
+    assert.equal((listeners.get('beforeinput') ?? []).length, 0)
+    assert.equal((listeners.get('input') ?? []).length, 0)
+    globalThis.ResizeObserver = originalResizeObserver
+    globalThis.WebSocket = originalWebSocket
+    globalThis.location = originalLocation
+    globalThis.fetch = originalFetch
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: originalNavigator,
+    })
+    resetConfigForTest()
+  }
+})
+
+test('TerminalSession image paste and drop stage image to target host and insert path', async () => {
+  setConfig(nonDefaultConfig)
+  const originalResizeObserver = globalThis.ResizeObserver
+  const originalWebSocket = globalThis.WebSocket
+  const originalLocation = globalThis.location
+  const originalFetch = globalThis.fetch
+
+  const sentFrames: string[] = []
+  const decoder = new TextDecoder()
+
+  class MockResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+  class MockWebSocket {
+    static OPEN = 1
+    binaryType = 'blob'
+    readyState = 1
+    onopen: (() => void) | null = null
+    close() {}
+    send(data: unknown) {
+      if (data instanceof Uint8Array) {
+        sentFrames.push(decoder.decode(data))
+      }
+    }
+  }
+
+  let uploadCalls = 0
+  let failUpload = false
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+  globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket
+  globalThis.location = { protocol: 'http:', host: 'localhost:8080' } as Location
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    const s = String(url)
+    if (s.includes('/api/ws-ticket')) {
+      return new Response(JSON.stringify({ ticket: 't-img' }), { status: 200 })
+    }
+    if (s === '/api/hosts/remote-ssh/terminal-paste-image') {
+      uploadCalls++
+      assert.equal(init?.method, 'POST')
+      if (failUpload) {
+        return new Response('image_too_large', { status: 413 })
+      }
+      return new Response(JSON.stringify({ path: '/tmp/vtc-paste-abc123.png' }), { status: 201 })
+    }
+    return new Response('not found', { status: 404 })
+  }) as unknown as typeof fetch
+
+  const containerListeners = new Map<string, Array<(ev: any) => void>>()
+  const mockContainer = {
+    clientWidth: 640,
+    clientHeight: 480,
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = containerListeners.get(type) ?? []
+      list.push(fn)
+      containerListeners.set(type, list)
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      const list = containerListeners.get(type) ?? []
+      containerListeners.set(
+        type,
+        list.filter((item) => item !== fn),
+      )
+    },
+    dispatch(type: string, ev: any) {
+      for (const fn of containerListeners.get(type) ?? []) fn(ev)
+    },
+  } as unknown as HTMLElement & { dispatch: (t: string, ev: any) => void }
+
+  const notices: Array<{ msg: string; level?: string }> = []
+  const session = new TerminalSession(
+    mockContainer,
+    's1',
+    {
+      onState: () => {},
+      onNotice: (msg, level) => notices.push({ msg, level }),
+    },
+    undefined,
+    'remote-ssh',
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  try {
+    const termAny = (session as any).term
+    const keyHandler = termAny.customKeyHandler as (e: KeyboardEvent) => boolean
+
+    // Ctrl+V remains raw terminal input (not intercepted as image paste)
+    assert.equal(
+      keyHandler({ type: 'keydown', key: 'v', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false } as KeyboardEvent),
+      true,
+    )
+
+    // Plain-text paste is untouched by image handler
+    let textPrevented = false
+    mockContainer.dispatch('paste', {
+      clipboardData: {
+        getData: (t: string) => (t === 'text/plain' ? 'hello' : ''),
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => new Blob(['x'], { type: 'image/png' }) }],
+      },
+      preventDefault: () => {
+        textPrevented = true
+      },
+      stopPropagation: () => {},
+    })
+    assert.equal(textPrevented, false)
+    assert.equal(uploadCalls, 0)
+
+    // Image paste uploads and inserts path (bracketed when bracketedPasteMode=true)
+    termAny.modes.bracketedPasteMode = true
+    let imagePrevented = false
+    mockContainer.dispatch('paste', {
+      clipboardData: {
+        getData: () => '',
+        files: [new Blob(['pngdata'], { type: 'image/png' })],
+      },
+      preventDefault: () => {
+        imagePrevented = true
+      },
+      stopPropagation: () => {},
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(imagePrevented, true)
+    assert.equal(uploadCalls, 1)
+    assert.deepEqual(sentFrames, ['\x1b[200~/tmp/vtc-paste-abc123.png\x1b[201~'])
+
+    // Drag-and-drop image file inserts plain path when bracketedPasteMode=false
+    sentFrames.length = 0
+    termAny.modes.bracketedPasteMode = false
+    let dropPrevented = false
+    mockContainer.dispatch('drop', {
+      dataTransfer: {
+        files: [new Blob(['pngdata'], { type: 'image/png' })],
+      },
+      preventDefault: () => {
+        dropPrevented = true
+      },
+      stopPropagation: () => {},
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(dropPrevented, true)
+    assert.equal(uploadCalls, 2)
+    assert.deepEqual(sentFrames, ['/tmp/vtc-paste-abc123.png'])
+
+    // Staging failure surfaces localized notice and inserts nothing
+    sentFrames.length = 0
+    failUpload = true
+    resetLocaleForTest('zh-CN')
+    mockContainer.dispatch('paste', {
+      clipboardData: {
+        getData: () => '',
+        files: [new Blob(['pngdata'], { type: 'image/png' })],
+      },
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.deepEqual(sentFrames, [])
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].level, 'warning')
+    assert.match(notices[0].msg, /图片粘贴失败/)
+  } finally {
+    session.dispose()
+    assert.equal((containerListeners.get('paste') ?? []).length, 0)
+    assert.equal((containerListeners.get('drop') ?? []).length, 0)
+    globalThis.ResizeObserver = originalResizeObserver
+    globalThis.WebSocket = originalWebSocket
+    globalThis.location = originalLocation
+    globalThis.fetch = originalFetch
     resetConfigForTest()
   }
 })

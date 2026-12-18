@@ -255,7 +255,7 @@ Visual Tmux Client 会在连接和创建会话时**默认自动开启鼠标支�
 - **左键点击状态栏窗口名** → 切换窗口
 - **在窗格边框上左键拖动** → 调整窗格大小
 - **在窗格内左键拖动** → 选中文本（松开即复制到 tmux 缓冲）
-- **在 macOS 上按住 Option（⌥）键（Linux/Windows 上按住 Shift 键）拖动鼠标** → 在本地选中终端文本（macOS 配合 `Cmd+C`、Linux/Windows 配合 `Ctrl+C` 或 `Ctrl+Shift+C` 复制到系统剪贴板）
+- **在所有平台上按住 Shift 键拖动鼠标** → 在本地选中终端文本（macOS 配合 `Cmd+C`、Linux/Windows 配合 `Ctrl+C` 或 `Ctrl+Shift+C` 复制到系统剪贴板）
 - **右键点击窗格** → 将右键事件发送给 tmux（弹出 tmux 快捷菜单），同时也会触发浏览器右键菜单
 
 ---

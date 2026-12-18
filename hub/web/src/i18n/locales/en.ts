@@ -283,6 +283,7 @@ export const en: LocaleMessages = {
     processExited: 'Process exited with code {code}',
     copyInsecureContextNotice: 'Copy failed: the browser exposes no clipboard outside a secure context (HTTPS or localhost).',
     copyBlockedNotice: 'Copy failed: clipboard access was denied or unavailable. Try again.',
+    pasteImageFailedNotice: 'Image paste failed: {error}',
   },
   files: {
     hostTitle: 'Host: {name}',

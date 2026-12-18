@@ -24,6 +24,18 @@ export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text)
 }
 
+export async function readDesktopClipboardImage(): Promise<Blob | null> {
+  if (!isDesktop()) return null
+  const res = await desktopRequest<{ hasImage?: boolean; mimeType?: string; dataBase64?: string }>('clipboard-image', {})
+  if (!res.hasImage || typeof res.dataBase64 !== 'string' || !res.dataBase64) return null
+  const binary = atob(res.dataBase64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return new Blob([bytes], { type: res.mimeType || 'image/png' })
+}
+
 export function isFullscreen(): boolean { return isDesktop() ? desktopFullscreen() : !!document.fullscreenElement }
 
 export async function enterFullscreen(element: HTMLElement): Promise<void> {
