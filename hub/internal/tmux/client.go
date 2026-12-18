@@ -89,15 +89,17 @@ func (c *Client) Exec(ctx context.Context, args ...string) (stdout, stderr strin
 // These defaults apply to the selected tmux server. Explicit session/window
 // overrides still take precedence over the global session/window defaults.
 var globalOptions = []struct {
-	scope string
-	name  string
-	value string
+	scope      string
+	name       string
+	value      string
+	bestEffort bool
 }{
-	{"-g", "window-size", "latest"},
-	{"-g", "mouse", "on"},
-	{"-s", "exit-unattached", "off"},
-	{"-g", "destroy-unattached", "off"},
-	{"-gw", "remain-on-exit", "failed"},
+	{"-g", "window-size", "latest", false},
+	{"-g", "mouse", "on", false},
+	{"-s", "exit-unattached", "off", false},
+	{"-g", "destroy-unattached", "off", false},
+	{"-gw", "remain-on-exit", "failed", false},
+	{"-s", "set-clipboard", "on", true},
 }
 
 // EnsureGlobalOptions applies display and session preservation defaults.
@@ -115,6 +117,9 @@ func (c *Client) EnsureGlobalOptions(ctx context.Context) error {
 			return fmt.Errorf("show-option %s: %w", option.name, err)
 		}
 		if code != 0 {
+			if option.bestEffort {
+				continue
+			}
 			return fmt.Errorf("show-option %s: %s", option.name, strings.TrimSpace(stderr))
 		}
 		if strings.TrimSpace(out) == option.value {
@@ -125,6 +130,9 @@ func (c *Client) EnsureGlobalOptions(ctx context.Context) error {
 			return fmt.Errorf("set-option %s: %w", option.name, err)
 		}
 		if code != 0 {
+			if option.bestEffort {
+				continue
+			}
 			return fmt.Errorf("set-option %s: %s", option.name, strings.TrimSpace(stderr))
 		}
 	}

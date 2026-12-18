@@ -89,15 +89,68 @@ type mockPTYServerState struct {
 	windowResizes   []struct{ cols, rows uint32 }
 	receivedBytes   bytes.Buffer
 	execCommand     string
+	controlCommands []string
+	tmuxOptions     map[string]string
+	rejectSetClip   bool
 	hangChannelOpen bool
 	hangPTY         bool
 	hangExec        bool
 }
 
+func (s *mockPTYServerState) handleControlExec(ch ssh.Channel, cmd string) {
+	s.mu.Lock()
+	s.controlCommands = append(s.controlCommands, cmd)
+	if s.tmuxOptions == nil {
+		s.tmuxOptions = map[string]string{
+			"mouse":         "on",
+			"set-clipboard": "on",
+		}
+	}
+	rejectClip := s.rejectSetClip
+	var stdout, stderr string
+	var exitCode uint32
+
+	switch {
+	case strings.Contains(cmd, "show-options") && strings.Contains(cmd, "mouse"):
+		stdout = s.tmuxOptions["mouse"] + "\n"
+	case strings.Contains(cmd, "show-options") && strings.Contains(cmd, "set-clipboard"):
+		if rejectClip {
+			stderr = "unknown option: set-clipboard\n"
+			exitCode = 1
+		} else {
+			stdout = s.tmuxOptions["set-clipboard"] + "\n"
+		}
+	case strings.Contains(cmd, "set-option") && strings.Contains(cmd, "mouse"):
+		if strings.Contains(cmd, "on") {
+			s.tmuxOptions["mouse"] = "on"
+		}
+	case strings.Contains(cmd, "set-option") && strings.Contains(cmd, "set-clipboard"):
+		if rejectClip {
+			stderr = "unknown option: set-clipboard\n"
+			exitCode = 1
+		} else if strings.Contains(cmd, "on") {
+			s.tmuxOptions["set-clipboard"] = "on"
+		}
+	}
+	s.mu.Unlock()
+
+	if stdout != "" {
+		_, _ = io.WriteString(ch, stdout) //nolint:errcheck // mock stdout
+	}
+	if stderr != "" {
+		_, _ = io.WriteString(ch.Stderr(), stderr) //nolint:errcheck // mock stderr
+	}
+	statusMsg := struct{ Status uint32 }{Status: exitCode}
+	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&statusMsg)) //nolint:errcheck // status
+	_ = ch.Close()                                                       //nolint:errcheck // close
+}
+
 func (s *mockPTYServerState) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	channelPTY := false
 	for req := range reqs {
 		switch req.Type {
 		case "pty-req":
+			channelPTY = true
 			s.mu.Lock()
 			s.ptyRequested = true
 			if len(req.Payload) >= 4 {
@@ -132,6 +185,11 @@ func (s *mockPTYServerState) handleSession(ch ssh.Channel, reqs <-chan *ssh.Requ
 				if uint32(len(req.Payload)) >= 4+cmdLen {
 					cmd = string(req.Payload[4 : 4+cmdLen])
 				}
+			}
+			if !channelPTY {
+				_ = req.Reply(true, nil) //nolint:errcheck // reply
+				go s.handleControlExec(ch, cmd)
+				return
 			}
 			s.mu.Lock()
 			s.execCommand = cmd
@@ -489,4 +547,103 @@ func TestRemoteTerminalHandoverImmunity(t *testing.T) {
 	if !bytes.Equal(readBuf, payload) {
 		t.Fatalf("got %q, want %q", readBuf, payload)
 	}
+}
+
+func TestRemoteTmuxOptionsConfigurationAndGracefulFallback(t *testing.T) {
+	t.Run("sets_missing_options_and_skips_when_already_on", func(t *testing.T) {
+		listener, hostKey, state := startMockPTYSSHServer(t)
+		state.mu.Lock()
+		state.tmuxOptions = map[string]string{
+			"mouse":         "off",
+			"set-clipboard": "external",
+		}
+		state.mu.Unlock()
+
+		_, portStr, err := net.SplitHostPort(listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reg, _ := setupTestRegistryWithHost(t, "opt-host", uint16(port), hostKey)
+		mgr := host.NewConnectionManager(host.DefaultConnectionConfig(), reg)
+		defer mgr.Close() //nolint:errcheck // test cleanup
+
+		lease, err := mgr.Lease(context.Background(), "opt-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		factory := host.NewRemoteProcessFactory(lease, "tmux")
+		proc1, err := factory.NewProcess(context.Background(), "s1", 80, 24)
+		if err != nil {
+			t.Fatalf("first NewProcess failed: %v", err)
+		}
+		_ = proc1.Close() //nolint:errcheck // cleanup
+
+		state.mu.Lock()
+		if state.tmuxOptions["mouse"] != "on" || state.tmuxOptions["set-clipboard"] != "on" {
+			t.Fatalf("expected mouse=on and set-clipboard=on, got %+v", state.tmuxOptions)
+		}
+		state.controlCommands = nil
+		state.mu.Unlock()
+
+		// Second attachment must only inspect (show-options) and never re-issue set-option.
+		proc2, err := factory.NewProcess(context.Background(), "s1", 80, 24)
+		if err != nil {
+			t.Fatalf("second NewProcess failed: %v", err)
+		}
+		_ = proc2.Close() //nolint:errcheck // cleanup
+
+		state.mu.Lock()
+		cmds := append([]string(nil), state.controlCommands...)
+		state.mu.Unlock()
+		for _, cmd := range cmds {
+			if strings.Contains(cmd, "set-option") {
+				t.Fatalf("unexpected redundant set-option on already-configured server: %q", cmd)
+			}
+		}
+	})
+
+	t.Run("older_tmux_rejecting_set_clipboard_still_attaches", func(t *testing.T) {
+		listener, hostKey, state := startMockPTYSSHServer(t)
+		state.mu.Lock()
+		state.tmuxOptions = map[string]string{"mouse": "off"}
+		state.rejectSetClip = true
+		state.mu.Unlock()
+
+		_, portStr, err := net.SplitHostPort(listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reg, _ := setupTestRegistryWithHost(t, "old-tmux-host", uint16(port), hostKey)
+		mgr := host.NewConnectionManager(host.DefaultConnectionConfig(), reg)
+		defer mgr.Close() //nolint:errcheck // test cleanup
+
+		lease, err := mgr.Lease(context.Background(), "old-tmux-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		proc, err := host.NewRemoteProcessFactory(lease, "tmux").NewProcess(context.Background(), "s1", 80, 24)
+		if err != nil {
+			t.Fatalf("expected attachment to succeed when set-clipboard is unsupported, got: %v", err)
+		}
+		_ = proc.Close() //nolint:errcheck // cleanup
+
+		state.mu.Lock()
+		mouseVal := state.tmuxOptions["mouse"]
+		state.mu.Unlock()
+		if mouseVal != "on" {
+			t.Fatalf("expected mouse=on even when set-clipboard unsupported, got %q", mouseVal)
+		}
+	})
 }

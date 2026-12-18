@@ -427,3 +427,18 @@ export async function changeHostSettings(
   if (!res.ok) throw new Error(await errorText(res))
   return (await res.json()) as HostSettings
 }
+
+export async function stageTerminalImage(blob: Blob, hostId = 'local'): Promise<string> {
+  const contentType = blob.type || 'image/png'
+  const res = await authFetch(`/api/hosts/${encodeURIComponent(hostId)}/terminal-paste-image`, {
+    method: 'POST',
+    headers: { 'Content-Type': contentType },
+    body: blob,
+  })
+  if (!res.ok) throw new Error(await errorText(res))
+  const data = (await res.json()) as { path?: unknown }
+  if (typeof data.path !== 'string' || !data.path) {
+    throw new Error('Invalid staged image path response')
+  }
+  return data.path
+}

@@ -7,10 +7,10 @@
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
-import { issueTicket, AuthError } from './api'
+import { issueTicket, AuthError, stageTerminalImage } from './api'
 import { proxyFailureText } from './hostErrors'
 import { getConfig } from './config'
-import { copyText } from './platform'
+import { copyText, readDesktopClipboardImage } from './platform'
 import { isDesktop } from './desktop'
 import { t } from './i18n/index'
 
@@ -65,6 +65,39 @@ export function shouldThrottleActivity(
   throttle = getConfig().web.activity_throttle,
 ): boolean {
   return now - lastActivityAt < throttle
+}
+
+export const MAX_OSC52_DECODED_BYTES = 2 * 1024 * 1024
+
+/**
+ * Parses an OSC 52 clipboard sequence body (`<selection>;<base64>`).
+ * Returns decoded UTF-8 text for valid bounded write payloads, or null for
+ * read queries (`?`), clears, malformed base64, or oversized payloads.
+ */
+export function parseOsc52WritePayload(
+  data: string,
+  maxDecodedBytes = MAX_OSC52_DECODED_BYTES,
+): string | null {
+  const sep = data.indexOf(';')
+  if (sep === -1) return null
+  const rawPayload = data.slice(sep + 1).replace(/\s+/g, '')
+  if (!rawPayload || rawPayload === '?') return null
+  const maxBase64Len = Math.ceil((maxDecodedBytes * 4) / 3) + 4
+  if (rawPayload.length > maxBase64Len) return null
+  if (rawPayload.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(rawPayload)) {
+    return null
+  }
+  try {
+    const binary = atob(rawPayload)
+    if (binary.length > maxDecodedBytes) return null
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return new TextDecoder('utf-8').decode(bytes)
+  } catch {
+    return null
+  }
 }
 
 // Every live attachment, so a rename can reach the ones whose view is parked in
@@ -173,6 +206,13 @@ export class TerminalSession {
   private session: string
   private hostId: string
   private hooks: TerminalHooks
+  private osc52Disposable: { dispose: () => void } | null = null
+  private imeComposing = false
+  private imeBeforeInputSeq = -1
+  private imeDataSentSeq = 0
+  private imeTimers = new Set<ReturnType<typeof setTimeout>>()
+  private imeCleanup: (() => void) | null = null
+  private imagePasteCleanup: (() => void) | null = null
 
   constructor(
     container: HTMLElement,
@@ -192,9 +232,9 @@ export class TerminalSession {
       // The unicode API (unicode11 addon + term.unicode.activeVersion) is a
       // proposed API in xterm 6.x; accessing it throws unless this is set.
       allowProposedApi: true,
-      // On macOS, xterm.js ignores Shift+drag when mouse tracking is active
-      // and requires Option+drag with this flag enabled to force selection.
-      macOptionClickForcesSelection: true,
+      // Disable macOS Option+drag forced selection so Shift+drag uniformly forces
+      // local selection across both macOS and Linux.
+      macOptionClickForcesSelection: false,
       scrollback: termCfg.scrollback,
       // WebKitGTK can resolve ui-monospace or an unavailable named font to a
       // proportional fallback before reaching the end of a font stack. xterm
@@ -213,9 +253,13 @@ export class TerminalSession {
     this.term.unicode.activeVersion = '11'
 
     this.term.open(container)
+    this.installUnifiedShiftSelection()
+    this.installMacImePunctuationGuard()
+    this.installImagePasteAndDropHandlers()
 
     // Input: forward every keystroke/paste verbatim as a binary frame.
     this.term.onData((data) => {
+      this.imeDataSentSeq++
       this.sendBinary(data)
     })
 
@@ -225,6 +269,11 @@ export class TerminalSession {
     this.term.onBinary((data) => {
       this.sendRawBinary(data)
     })
+
+    // Sync OSC 52 clipboard writes from local or remote tmux/TUI apps to the
+    // local system clipboard; ignore queries (?) and oversized payloads.
+    this.osc52Disposable =
+      this.term.parser?.registerOscHandler?.(52, (data: string) => this.handleOsc52(data)) ?? null
 
     // Copy: Cmd+C on macOS, Ctrl+C / Ctrl+Shift+C on non-macOS, when there is
     // an active selection. Without a selection (and always for Ctrl+C on macOS),
@@ -611,6 +660,212 @@ export class TerminalSession {
     return typeof this.container.contains === 'function' && this.container.contains(el)
   }
 
+  private installUnifiedShiftSelection(): void {
+    const selectionService = (
+      this.term as unknown as {
+        _core?: { _selectionService?: { shouldForceSelection?: (ev: MouseEvent) => boolean } }
+      }
+    )._core?._selectionService
+    if (selectionService && typeof selectionService.shouldForceSelection === 'function') {
+      selectionService.shouldForceSelection = (ev: MouseEvent) => Boolean(ev.shiftKey)
+    }
+  }
+
+  private scheduleImeTimeout(fn: () => void): void {
+    const timer = setTimeout(() => {
+      this.imeTimers.delete(timer)
+      if (!this.disposed) fn()
+    }, 0)
+    this.imeTimers.add(timer)
+  }
+
+  // On macOS WKWebView with Chinese IME, Shift+punctuation (e.g. `():"`) fires:
+  //   keydown(Shift) -> beforeinput(insertText) -> input(insertText, composed=true) -> keydown(229)
+  // xterm's _inputEvent ignores composed input once _keyDownSeen is set by Shift,
+  // and keydown(229) runs after textarea.value already holds the character so
+  // CompositionHelper's oldValue===newValue check drops it. Track beforeinput->input
+  // without mutating textarea.value (which would trigger spurious DEL diffs).
+  private installMacImePunctuationGuard(): void {
+    const textarea = (this.term as unknown as { textarea?: HTMLTextAreaElement | null }).textarea
+    if (!textarea || typeof textarea.addEventListener !== 'function') return
+
+    const onCompositionStart = (): void => {
+      this.imeComposing = true
+      this.imeBeforeInputSeq = -1
+    }
+    const onCompositionEnd = (): void => {
+      this.imeComposing = false
+      this.imeBeforeInputSeq = -1
+    }
+    const onBeforeInput = (ev: Event): void => {
+      if (!isMacPlatform() || this.imeComposing) return
+      const inputEv = ev as InputEvent
+      if (inputEv.inputType === 'insertText') {
+        this.imeBeforeInputSeq = this.imeDataSentSeq
+      }
+    }
+    const onInput = (ev: Event): void => {
+      if (!isMacPlatform() || this.imeComposing) return
+      const inputEv = ev as InputEvent
+      if (
+        inputEv.inputType === 'insertText' &&
+        !inputEv.isComposing &&
+        typeof inputEv.data === 'string' &&
+        inputEv.data.length > 0 &&
+        this.imeBeforeInputSeq >= 0 &&
+        this.imeDataSentSeq === this.imeBeforeInputSeq
+      ) {
+        const seqBefore = this.imeBeforeInputSeq
+        const committed = inputEv.data
+        this.imeBeforeInputSeq = -1
+        this.scheduleImeTimeout(() => {
+          if (this.imeDataSentSeq === seqBefore) {
+            this.sendBinary(committed)
+          }
+        })
+      } else {
+        this.imeBeforeInputSeq = -1
+      }
+    }
+
+    textarea.addEventListener('compositionstart', onCompositionStart)
+    textarea.addEventListener('compositionend', onCompositionEnd)
+    textarea.addEventListener('beforeinput', onBeforeInput, true)
+    textarea.addEventListener('input', onInput)
+    this.imeCleanup = () => {
+      textarea.removeEventListener('compositionstart', onCompositionStart)
+      textarea.removeEventListener('compositionend', onCompositionEnd)
+      textarea.removeEventListener('beforeinput', onBeforeInput, true)
+      textarea.removeEventListener('input', onInput)
+    }
+  }
+
+  private extractImageFromDataTransfer(dt: DataTransfer | null | undefined): Blob | null {
+    if (!dt) return null
+    const items = dt.items
+    if (items) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]
+        if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+          const file = item.getAsFile()
+          if (file) return file
+        }
+      }
+    }
+    const files = dt.files
+    if (files) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i]
+        if (file && file.type && file.type.startsWith('image/')) {
+          return file
+        }
+      }
+    }
+    return null
+  }
+
+  private hasImageInDataTransfer(dt: DataTransfer | null | undefined): boolean {
+    if (!dt) return false
+    if (dt.items) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i]
+        if (item.kind === 'file' && item.type && item.type.startsWith('image/')) return true
+      }
+    }
+    if (dt.files) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const file = dt.files[i]
+        if (file && file.type && file.type.startsWith('image/')) return true
+      }
+    }
+    return false
+  }
+
+  private installImagePasteAndDropHandlers(): void {
+    const el = this.container
+    if (!el || typeof el.addEventListener !== 'function') return
+
+    const onPaste = (ev: Event): void => {
+      const clipEv = ev as ClipboardEvent
+      const dt = clipEv.clipboardData
+      const plainText = dt?.getData?.('text/plain') ?? ''
+      if (plainText.length > 0) return
+
+      const domImage = this.extractImageFromDataTransfer(dt)
+      if (domImage) {
+        clipEv.preventDefault?.()
+        clipEv.stopPropagation?.()
+        void this.uploadAndInsertImage(domImage)
+        return
+      }
+      if (isDesktop()) {
+        clipEv.preventDefault?.()
+        clipEv.stopPropagation?.()
+        void this.uploadDesktopClipboardImage()
+      }
+    }
+
+    const onDragOver = (ev: Event): void => {
+      const dragEv = ev as DragEvent
+      if (this.hasImageInDataTransfer(dragEv.dataTransfer)) {
+        dragEv.preventDefault?.()
+      }
+    }
+
+    const onDrop = (ev: Event): void => {
+      const dragEv = ev as DragEvent
+      const imageFile = this.extractImageFromDataTransfer(dragEv.dataTransfer)
+      if (!imageFile) return
+      dragEv.preventDefault?.()
+      dragEv.stopPropagation?.()
+      void this.uploadAndInsertImage(imageFile)
+    }
+
+    el.addEventListener('paste', onPaste, true)
+    el.addEventListener('dragover', onDragOver)
+    el.addEventListener('drop', onDrop)
+    this.imagePasteCleanup = () => {
+      el.removeEventListener('paste', onPaste, true)
+      el.removeEventListener('dragover', onDragOver)
+      el.removeEventListener('drop', onDrop)
+    }
+  }
+
+  private async uploadDesktopClipboardImage(): Promise<void> {
+    try {
+      const blob = await readDesktopClipboardImage()
+      if (!blob) return
+      await this.uploadAndInsertImage(blob)
+    } catch (err) {
+      if (this.disposed) return
+      const detail = err instanceof Error ? err.message : String(err)
+      this.hooks.onNotice(t('terminal.pasteImageFailedNotice', { error: detail }), 'warning')
+    }
+  }
+
+  private async uploadAndInsertImage(blob: Blob): Promise<void> {
+    if (this.disposed) return
+    if (!this.isAttached()) {
+      this.hooks.onNotice(t('terminal.noLiveTerminalNotice'), 'warning')
+      return
+    }
+    try {
+      const stagedPath = await stageTerminalImage(blob, this.hostId)
+      if (this.disposed) return
+      const bracketed = Boolean(
+        (this.term as unknown as { modes?: { bracketedPasteMode?: boolean } }).modes?.bracketedPasteMode,
+      )
+      const payload = bracketed ? `\x1b[200~${stagedPath}\x1b[201~` : stagedPath
+      if (!this.insertText(payload)) {
+        this.hooks.onNotice(t('terminal.noLiveTerminalNotice'), 'warning')
+      }
+    } catch (err) {
+      if (this.disposed) return
+      const detail = err instanceof Error ? err.message : String(err)
+      this.hooks.onNotice(t('terminal.pasteImageFailedNotice', { error: detail }), 'warning')
+    }
+  }
+
   selectAll(): void {
     this.term.selectAll()
   }
@@ -618,13 +873,24 @@ export class TerminalSession {
   copySelection(): boolean {
     const selection = this.term.getSelection()
     if (!selection) return false
+    this.writeClipboardText(selection)
+    return true
+  }
+
+  private handleOsc52(data: string): boolean {
+    const text = parseOsc52WritePayload(data)
+    if (text !== null) {
+      this.writeClipboardText(text)
+    }
+    return true
+  }
+
+  private writeClipboardText(text: string): void {
     // navigator.clipboard exists only in a secure context. Served over plain
     // HTTP to anything but localhost — the documented LAN deployment — it is
     // undefined, and calling .writeText on it throws a TypeError out of
     // xterm's keydown dispatch: an uncaught error that trips main.ts's global
-    // banner and aborts the rest of xterm's key handling. Swallow the key in
-    // that case too, because falling through would send 0x03 (SIGINT) to the
-    // shell, which is emphatically not what a copy gesture asked for.
+    // banner and aborts the rest of xterm's key handling.
     const clipboard =
       typeof navigator !== 'undefined' ? (navigator.clipboard as Clipboard | undefined) : undefined
     if (!clipboard && !isDesktop()) {
@@ -632,20 +898,27 @@ export class TerminalSession {
         t('terminal.copyInsecureContextNotice'),
         'warning',
       )
-      return true
+      return
     }
-    copyText(selection).catch(() => {
+    copyText(text).catch(() => {
       // A blocked clipboard is a degraded-but-recoverable state, not a
       // failure of the terminal itself: warn rather than error.
       this.hooks.onNotice(t('terminal.copyBlockedNotice'), 'warning')
     })
-    return true
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     liveSessions.delete(this)
+    this.osc52Disposable?.dispose()
+    this.osc52Disposable = null
+    this.imeCleanup?.()
+    this.imeCleanup = null
+    this.imagePasteCleanup?.()
+    this.imagePasteCleanup = null
+    for (const timer of this.imeTimers) clearTimeout(timer)
+    this.imeTimers.clear()
     this.generation++
     this.pendingChunks = []
     this.pendingBytes = 0

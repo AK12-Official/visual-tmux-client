@@ -201,6 +201,14 @@ func TestGlobalOptionsNoRedundantRepaint(t *testing.T) {
 		t.Errorf("expected window-size latest, got %q", winOut)
 	}
 
+	clipOut, _, _, err := c.Exec(ctx, "show-options", "-sv", "set-clipboard")
+	if err != nil {
+		t.Fatalf("show-options set-clipboard failed: %v", err)
+	}
+	if strings.TrimSpace(clipOut) != "on" {
+		t.Errorf("expected set-clipboard on, got %q", clipOut)
+	}
+
 	// Calling again when already set: verify options remain unchanged
 	if err := c.EnsureGlobalOptions(ctx); err != nil {
 		t.Fatalf("EnsureGlobalOptions second call failed: %v", err)

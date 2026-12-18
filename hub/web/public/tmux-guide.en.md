@@ -255,7 +255,7 @@ With mouse mode enabled:
 - **Left click window name in status line** → Switch window
 - **Drag pane border with left button** → Resize panes
 - **Drag inside pane with left button** → Select text (releasing copies to tmux buffer)
-- **Hold Option (⌥) on macOS or Shift on Linux/Windows while dragging** → Select text locally in the terminal (use with `Cmd+C` on macOS or `Ctrl+C` / `Ctrl+Shift+C` on Linux/Windows to copy to the system clipboard)
+- **Hold Shift while dragging** → Select text locally in the terminal on all platforms (use with `Cmd+C` on macOS or `Ctrl+C` / `Ctrl+Shift+C` on Linux/Windows to copy to the system clipboard)
 - **Right click pane** → Forward right-click to tmux (opens tmux's context menu) alongside the browser context menu
 
 ---
