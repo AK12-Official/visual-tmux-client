@@ -36,7 +36,7 @@ type RemoteProcessFactory struct {
 
 func NewRemoteProcessFactory(lease ClientLease, tmuxPath string) *RemoteProcessFactory {
 	if tmuxPath == "" {
-		tmuxPath = "tmux"
+		tmuxPath = defaultTmuxBinary
 	}
 	return &RemoteProcessFactory{
 		lease:    lease,
@@ -164,6 +164,13 @@ func (f *RemoteProcessFactory) NewProcess(
 			_ = conn.Close() //nolint:errcheck // teardown on failure
 		}
 	}()
+
+	if err := ensureRemoteTmuxOptions(setupCtx, conn.Client, f.tmuxPath); err != nil {
+		if setupCtx.Err() != nil {
+			return nil, fmt.Errorf("ensure remote tmux options timed out or cancelled: %w", setupCtx.Err())
+		}
+		return nil, fmt.Errorf("ensure remote tmux options: %w", err)
+	}
 
 	sshSession, stdinPipe, stdoutPipe, err := startSSHSession(
 		setupCtx, conn.Client, f.tmuxPath, sessionName, cols, rows,

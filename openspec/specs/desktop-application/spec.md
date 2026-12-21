@@ -100,11 +100,17 @@ The desktop entry SHALL support explicit configuration selection and otherwise d
 
 ### Requirement: Desktop terminal interaction parity
 
-The desktop workspace SHALL preserve byte-faithful terminal output, control-key input, Chinese input method composition, paste, mouse/trackpad history scrolling, selection/copy, measured resize, fullscreen refit and reconnect behavior. Copy without a terminal selection SHALL NOT consume the terminal interrupt key. Native menus SHALL NOT intercept required terminal input. Clipboard failures SHALL be visible. Continuous output SHALL retain the existing bounded backpressure behavior.
+The desktop workspace SHALL preserve byte-faithful terminal output, control-key input, Chinese IME composition and punctuation input, text and image paste, mouse/trackpad history scrolling, unified `Shift`-drag selection/copy, OSC 52 clipboard sync, measured resize, fullscreen refit and reconnect behavior. Copy without a selection SHALL NOT consume `Ctrl+C`. Native menus SHALL NOT intercept required terminal input, and clipboard failures SHALL be visible.
 
 #### Scenario: Input method and paste
-- **WHEN** the user composes Chinese text and pastes multiline text into a focused desktop terminal
-- **THEN** the committed text reaches the selected session without duplicate composition input or lost characters
+
+- **WHEN** the user composes Chinese text, types punctuation such as `(`, `)`, `:`, or `"` under macOS Chinese IME, and pastes multiline text into a focused desktop terminal
+- **THEN** each punctuation character commits on the first press and committed text reaches the selected session without duplicate composition input or lost characters
+
+#### Scenario: Desktop clipboard image paste fallback
+
+- **WHEN** the user invokes paste in the desktop terminal while the OS clipboard contains an image and no plain text, even if the WebView `ClipboardEvent` omits image items
+- **THEN** the desktop workspace reads the native clipboard image, uploads it to the active session's host, and inserts the staged file path into the terminal
 
 #### Scenario: Copy versus interrupt
 - **WHEN** the user copies selected terminal text and later sends Ctrl+C with no selection

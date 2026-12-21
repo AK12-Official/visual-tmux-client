@@ -41,6 +41,7 @@ type Runtime struct {
 	Sessions  Sessions
 	Files     Files
 	Processes terminal.ProcessFactory
+	Images    ImageStager
 }
 
 // Resolver selects a runtime without initiating remote work.
@@ -50,7 +51,6 @@ type Resolver interface {
 
 type localResolver struct{ runtime Runtime }
 
-// NewLocalResolver exposes only the immutable built-in local host.
 // NewLocalResolver exposes only the immutable built-in local host.
 func NewLocalResolver(s Sessions, f Files, p terminal.ProcessFactory) Resolver {
 	return &localResolver{
@@ -63,6 +63,7 @@ func NewLocalResolver(s Sessions, f Files, p terminal.ProcessFactory) Resolver {
 			Sessions:  s,
 			Files:     f,
 			Processes: p,
+			Images:    NewLocalImageStager(),
 		},
 	}
 }
@@ -104,6 +105,10 @@ func (r *multiHostResolver) Resolve(ctx context.Context, id ID) (Runtime, error)
 	}
 	switch h.ConnectionType {
 	case ConnectionTypeLocal:
+		images := r.local.Images
+		if images == nil {
+			images = NewLocalImageStager()
+		}
 		return Runtime{
 			Target: Target{
 				HostID:             h.ID,
@@ -113,6 +118,7 @@ func (r *multiHostResolver) Resolve(ctx context.Context, id ID) (Runtime, error)
 			Sessions:  r.local.Sessions,
 			Files:     r.local.Files,
 			Processes: r.local.Processes,
+			Images:    images,
 		}, nil
 	case ConnectionTypeSSH:
 		if r.connMgr == nil {
@@ -136,6 +142,7 @@ func (r *multiHostResolver) Resolve(ctx context.Context, id ID) (Runtime, error)
 			Sessions:  sessions,
 			Files:     fileService,
 			Processes: processes,
+			Images:    NewRemoteImageStager(lease),
 		}, nil
 	default:
 		return Runtime{}, &Error{

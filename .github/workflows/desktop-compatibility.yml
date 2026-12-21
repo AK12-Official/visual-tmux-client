@@ -79,11 +79,17 @@ jobs:
             pkg-config libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth openbox libxtst6 dbus-x11 tmux \
             weston libweston-13-dev ibus ibus-libpinyin ibus-gtk4 \
             xdg-desktop-portal xdg-desktop-portal-gtk at-spi2-core gir1.2-atspi-2.0 python3-gi
+      # Homebrew ended macOS Intel (x86_64) bottle support in September 2026;
+      # installing tmux or librsvg on macos-15-intel builds large dependency
+      # trees from source and exceeds the job timeout. macos-15 (arm64) and
+      # ubuntu-24.04 cover the disposable tmux fixture and icon verification,
+      # while macos-15-intel still verifies amd64 compilation, native tests,
+      # packaging, and Launch Services startup.
       - name: Ensure disposable tmux fixture dependency on macOS
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
         run: command -v tmux >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
       - name: Check the committed application icon against its artwork
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
         run: |
           # Structure, not bytes: rasterizer versions differ between machines.
           HOMEBREW_NO_AUTO_UPDATE=1 brew install librsvg

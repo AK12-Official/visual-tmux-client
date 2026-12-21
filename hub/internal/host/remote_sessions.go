@@ -23,7 +23,7 @@ type RemoteSessionBackend struct {
 
 func NewRemoteSessionBackend(lease ClientLease, home, tmuxPath string) *RemoteSessionBackend {
 	if tmuxPath == "" {
-		tmuxPath = "tmux"
+		tmuxPath = defaultTmuxBinary
 	}
 	if home == "" {
 		home = "."
@@ -180,6 +180,9 @@ func (b *RemoteSessionBackend) Create(ctx context.Context, name string) (*sessio
 			return nil, session.ErrNameInUse
 		}
 		return nil, fmt.Errorf("tmux new-session: %s", strings.TrimSpace(stderr))
+	}
+	if client, err := b.lease.GetControl(ctx); err == nil {
+		_ = ensureRemoteTmuxOptions(ctx, client, b.tmuxPath) //nolint:errcheck // best-effort option sync after create
 	}
 	sess, err := b.Get(ctx, name)
 	if err != nil {
