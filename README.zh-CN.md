@@ -139,4 +139,4 @@ docs/                         桌面端文档与发布说明
 
 欢迎提交 Issue 和 Pull Request，详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)。
 
-基于 [MIT 许可证](LICENSE) 开源 © 2026 AK12-Official 及贡献者。
+基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 许可 © 2026 AK12-Official 及贡献者。

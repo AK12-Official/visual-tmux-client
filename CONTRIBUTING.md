@@ -97,7 +97,7 @@ Rules are defined in root `.golangci.yml`:
 - Never commit tokens, `.env` files, `.mcp.json`, or other machine-local configuration.
 - Update the README or OpenSpec specifications when public behavior changes.
 
-By contributing, you agree that your contribution is licensed under the MIT License.
+By contributing, you agree that your contribution is licensed under the MIT + NO CLAUDE License (MITNC-1.0).
 
 ## Release process
 

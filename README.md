@@ -139,4 +139,4 @@ docs/                         Desktop guides and release notes
 
 Contributions and bug reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
-Licensed under the [MIT License](LICENSE) © 2026 AK12-Official and contributors.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 AK12-Official and contributors.
